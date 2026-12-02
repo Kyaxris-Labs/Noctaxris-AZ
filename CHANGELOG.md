@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.5.2
+
+Patch after 1.5.1: Go module refresh. Docker Hub: `kyaxris/noctaxris-az` (`1.5.2`, `1.5`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
+
+- Dependencies: `go-jose/v4` v4.1.9, `golang.org/x/crypto` v0.59.0, `moby/moby` client v0.6.3 / api v1.57.0, `modernc.org/sqlite` v1.64.0, and related indirects.
+
 ## 1.5.1
 
 Patch after 1.5.0: Go 1.27.4 for stdlib net/http govulncheck clear. Docker Hub: `kyaxris/noctaxris-az` (`1.5.1`, `1.5`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
