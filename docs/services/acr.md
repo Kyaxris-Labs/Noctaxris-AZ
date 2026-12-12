@@ -34,7 +34,7 @@ Authenticated callers:
 
 ARM evaluation uses the registry resource id when an ARM row matches. Match order: `{name}.azurecr.io` / `{name}.containerregistry.azure.net` Host, then the first repository path segment. PUT the ARM registry first if you want that scoped id. When no row matches, evaluation uses `/subscriptions/{id}` (`NOCTAXRIS_AZ_SUBSCRIPTION_ID` unless the handler overrides it). Graph `aud` is HTTP 403 `DENIED`. Directory ARM Bearer is accepted on V2 (same token as ARM CRUD).
 
-`GET /oauth2/token` (and `POST`) is optional docker-login theatre. A valid root, ARM, or ACR Bearer (or Basic where the password is that token) returns `token` / `access_token` as an RS256 lab JWT (`aud` `https://containerregistry.azure.net`). `/v2/` accepts that JWT. RBAC still runs on each V2 call; the JWT `scope` query string does not grant push.
+`GET /oauth2/token` (and `POST`) is optional docker-login theatre. `service` must be omitted, `containerregistry.azure.net`, or `https://containerregistry.azure.net` (a trailing slash is accepted). Any other `service` is HTTP 400 and does not mint. A valid root, ARM, or ACR Bearer (or Basic where the password is that token) returns `token` / `access_token` as an RS256 lab JWT whose `aud` is always `https://containerregistry.azure.net`. `/v2/` accepts that JWT. RBAC still runs on each V2 call; the JWT `scope` query string does not grant push.
 
 ## Detailed actions
 

@@ -1,11 +1,14 @@
 package entra_test
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/config"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authn"
@@ -91,6 +94,163 @@ func TestDataPlaneOnBehalfOfAudiences(t *testing.T) {
 	if _, ok := oauthBody(t, withoutUse)["access_token"]; ok {
 		t.Fatal("jwt-bearer without requested_token_use minted an access token")
 	}
+}
+
+func TestOnBehalfOfAssertionAudienceBoundaries(t *testing.T) {
+	st := openStore(t)
+	svc, mux := newEntraMux(t, st)
+	armAccess, _, oid := directoryUserARMToken(t, mux)
+	vaultScope := authn.AudienceVault + "/.default"
+
+	legacyAccess, _, legacyOID := directoryUserToken(t, mux, authn.AudienceARMLegacy+"/.default", authn.AudienceARMLegacy)
+	assertOnBehalfMint(t, mux, legacyAccess, legacyOID, "scope", vaultScope, authn.AudienceVault)
+
+	pureARM := unsignedCompactJWT(t, []any{authn.AudienceARM + "/", authn.AudienceARMLegacy})
+	if err := st.PutAccessToken(authn.HashToken(pureARM), oid, time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	assertOnBehalfMint(t, mux, pureARM, oid, "resource", authn.AudienceStorage+"/", authn.AudienceStorage)
+
+	mixed := []any{
+		[]any{authn.AudienceVault, authn.AudienceARM},
+		[]any{authn.AudienceARM, authn.AudienceStorage},
+		[]any{authn.AudienceGraph, authn.AudienceARM},
+		[]any{authn.AudienceEventGrid, authn.AudienceARMLegacy},
+	}
+	for _, aud := range mixed {
+		tok := unsignedCompactJWT(t, aud)
+		if err := st.PutAccessToken(authn.HashToken(tok), oid, time.Now().UTC().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		assertOnBehalfRejected(t, mux, tok, "scope", vaultScope)
+	}
+
+	tampered := replaceJWTPayload(t, armAccess, map[string]any{"aud": authn.AudienceARM, "oid": "other-principal"})
+	assertOnBehalfRejected(t, mux, tampered, "scope", vaultScope)
+
+	emptyAud, _, err := svc.MintAccessToken(oid, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertOnBehalfRejected(t, mux, emptyAud, "scope", vaultScope)
+
+	for _, aud := range []string{
+		authn.AudienceARM + " " + authn.AudienceVault,
+		authn.AudienceARM + "/subscriptions/example",
+		authn.AudienceARM + ".evil.example",
+		authn.AudienceVault,
+		authn.AudienceStorage,
+		authn.AudienceGraph,
+		authn.AudienceEventGrid,
+	} {
+		tok, _, err := svc.MintAccessToken(oid, aud)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOnBehalfRejected(t, mux, tok, "scope", vaultScope)
+	}
+}
+
+func TestOnBehalfOfScopeResourceDoesNotSmuggle(t *testing.T) {
+	st := openStore(t)
+	_, mux := newEntraMux(t, st)
+	armAccess, _, oid := directoryUserARMToken(t, mux)
+
+	rejected := []url.Values{
+		onBehalfValues(armAccess, "scope", authn.AudienceGraph+" "+authn.AudienceVault),
+		onBehalfValues(armAccess, "scope", authn.AudienceGraph+"/.default"),
+		onBehalfValues(armAccess, "scope", authn.AudienceVault+".evil.example/.default"),
+		onBehalfValues(armAccess, "scope", authn.AudienceVault+"/secrets"),
+		onBehalfValues(armAccess, "scope", authn.AudienceVault+"/secrets/.default"),
+		onBehalfValues(armAccess, "scope", "https://VAULT.AZURE.NET/.default"),
+		onBehalfValues(armAccess, "scope", authn.AudienceVault+"/.default/"),
+		onBehalfValues(armAccess, "scope", authn.AudienceVault+"/user_impersonation"),
+		onBehalfValues(armAccess, "scope", authn.AudienceARM+"/.default"),
+		onBehalfValues(armAccess, "scope", "/.default"),
+		onBehalfValues(armAccess, "scope", authn.AudienceVault+"/.default "+authn.AudienceGraph+"/.default"),
+		onBehalfValues(armAccess, "resource", authn.AudienceEventGrid),
+		{
+			"grant_type":          {grantJWTBearer()},
+			"requested_token_use": {"on_behalf_of"},
+			"assertion":           {armAccess},
+			"scope":               {authn.AudienceGraph + "/.default"},
+			"resource":            {authn.AudienceVault},
+		},
+	}
+	for _, form := range rejected {
+		rec := tokenPOST(t, mux, tokenPath(), form.Encode())
+		if rec.Code != http.StatusBadRequest || oauthError(t, rec) != "invalid_grant" {
+			t.Fatalf("smuggled audience: %d %s", rec.Code, rec.Body.String())
+		}
+		if _, ok := oauthBody(t, rec)["access_token"]; ok {
+			t.Fatalf("smuggled audience minted a token: %s", rec.Body.String())
+		}
+	}
+
+	kept := tokenPOST(t, mux, tokenPath(), url.Values{
+		"grant_type":          {grantJWTBearer()},
+		"requested_token_use": {"on_behalf_of"},
+		"assertion":           {armAccess},
+		"scope":               {authn.AudienceVault + " " + authn.AudienceGraph + "/.default"},
+		"resource":            {authn.AudienceGraph},
+	}.Encode())
+	if kept.Code != http.StatusOK {
+		t.Fatalf("first vault scope: %d %s", kept.Code, kept.Body.String())
+	}
+	if aud, gotOID := tokenAudienceAndOID(t, oauthBody(t, kept)); aud != authn.AudienceVault || gotOID != oid {
+		t.Fatalf("first vault scope aud=%q oid=%q", aud, gotOID)
+	}
+}
+
+func TestOnBehalfOfExpiredAssertionDoesNotMint(t *testing.T) {
+	st := openStore(t)
+	svc, mux := newEntraMux(t, st)
+	armAccess, _, _ := directoryUserARMToken(t, mux)
+	svc.Now = func() time.Time { return time.Now().UTC().Add(2 * time.Hour) }
+	rec := tokenPOST(t, mux, tokenPath(), onBehalfForm(armAccess, "scope", authn.AudienceVault+"/.default"))
+	if rec.Code != http.StatusBadRequest || oauthError(t, rec) != "invalid_grant" {
+		t.Fatalf("expired assertion: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := oauthBody(t, rec)["access_token"]; ok {
+		t.Fatal("expired assertion minted an access token")
+	}
+}
+
+func unsignedCompactJWT(t *testing.T, aud any) string {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{"aud": aud})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+	return enc([]byte(`{"alg":"RS256","typ":"JWT"}`)) + "." + enc(payload) + ".sig"
+}
+
+func replaceJWTPayload(t *testing.T, token string, claims map[string]any) string {
+	t.Helper()
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("token parts=%d", len(parts))
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts[1] = base64.RawURLEncoding.EncodeToString(payload)
+	parts[2] = parts[2] + "x"
+	return strings.Join(parts, ".")
+}
+
+func onBehalfValues(assertion, audienceKey, audienceValue string) url.Values {
+	form := url.Values{
+		"grant_type":          {grantJWTBearer()},
+		"requested_token_use": {"on_behalf_of"},
+		"assertion":           {assertion},
+	}
+	if audienceKey != "" {
+		form.Set(audienceKey, audienceValue)
+	}
+	return form
 }
 
 func directoryUserARMToken(t *testing.T, mux http.Handler) (access, refresh, oid string) {

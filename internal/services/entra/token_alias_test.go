@@ -186,6 +186,37 @@ func TestTokenAliasesDeviceRefreshAndWIF(t *testing.T) {
 	}
 }
 
+func TestUnsupportedGrantTypeNamesJWTBearer(t *testing.T) {
+	st := openStore(t)
+	_, mux := newEntraMux(t, st)
+	rec := tokenPOST(t, mux, "/common/oauth2/v2.0/token", "grant_type=authorization_code")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["error"] != "unsupported_grant_type" {
+		t.Fatalf("error=%#v", body)
+	}
+	desc, _ := body["error_description"].(string)
+	for _, grant := range []string{
+		"client_credentials",
+		"password",
+		"refresh_token",
+		"urn:ietf:params:oauth:grant-type:device_code",
+		"urn:ietf:params:oauth:grant-type:jwt-bearer",
+	} {
+		if !strings.Contains(desc, grant) {
+			t.Fatalf("error_description %q omits %s", desc, grant)
+		}
+	}
+	if _, minted := body["access_token"]; minted {
+		t.Fatalf("unsupported grant minted a token: %#v", body)
+	}
+}
+
 func TestMountLiteralTenantsDoesNotPanic(t *testing.T) {
 	st := openStore(t)
 	svc := &entra.Service{Store: st, TenantID: config.DefaultTenantID, PublicBase: "http://127.0.0.1:4599"}

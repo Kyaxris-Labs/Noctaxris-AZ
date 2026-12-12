@@ -43,7 +43,7 @@ func (s *Service) dispatchToken(w http.ResponseWriter, r *http.Request) {
 	case grantOBO:
 		s.tokenOnBehalfOf(w, r)
 	default:
-		azerrors.WriteOAuth(w, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be client_credentials, password, refresh_token, or device_code")
+		azerrors.WriteOAuth(w, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be client_credentials, password, refresh_token, urn:ietf:params:oauth:grant-type:device_code, or urn:ietf:params:oauth:grant-type:jwt-bearer")
 	}
 }
 
@@ -217,18 +217,26 @@ func (s *Service) tokenOnBehalfOf(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// accessTokenAudienceIsARM reports whether every aud value is Azure Resource Manager.
+// A mixed array that also lists Key Vault, Storage, Graph, or any other resource is rejected.
+// An empty aud is rejected so a missing audience cannot pass as ARM.
 func accessTokenAudienceIsARM(token string) bool {
 	_, claims, err := authn.DecodeJWTUnverified(token)
 	if err != nil {
 		return false
 	}
-	for _, aud := range authn.ClaimAudiences(claims) {
+	auds := authn.ClaimAudiences(claims)
+	if len(auds) == 0 {
+		return false
+	}
+	for _, aud := range auds {
 		switch authn.NormalizeAudience(aud) {
 		case authn.NormalizeAudience(authn.AudienceARM), authn.NormalizeAudience(authn.AudienceARMLegacy):
-			return true
+		default:
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func (s *Service) tokenRefresh(w http.ResponseWriter, r *http.Request) {

@@ -23,6 +23,7 @@ IMDS shape (`expires_in`/`expires_on`/`not_before` as strings).
 
 Path is on the API listener. Mint allows a loopback or link-local peer. A peer inside
 `NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR` may mint too (comma-separated CIDRs; default empty).
+A CIDR that matches every address is rejected at startup.
 An address outside that list, including other RFC1918 peers, is denied even when `Host`
 is `169.254.169.254` (or `metadata` / `metadata.azure.com`).
 Empty `RemoteAddr` fails closed. Other remote addresses receive HTTP 403.

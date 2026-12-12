@@ -47,7 +47,7 @@ Noctaxris-AZ fails closed. Defaults favor a loopback lab on a single laptop.
 - Root token comes from `NOCTAXRIS_AZ_ROOT_ACCESS_TOKEN` and maps to `NOCTAXRIS_AZ_ROOT_CLIENT_ID`. `IsRoot` is that exact bearer match.
 - `POST /_noctaxris-az/lab/subscriptions:seedStandalone` is off unless `NOCTAXRIS_AZ_LAB_STANDALONE=1`. Off is HTTP 404 before authentication, and the path is not on the public list. On, the handler runs after the normal bearer check and allows only the root token. It inserts one directory user in the configured tenant (not a second tenant), sets a password hash, and assigns Owner (`8e3af657-a8ff-443c-a75c-2fe8c4bcb635`) at `/subscriptions/{newId}` with principal type User. It does not assign a directory role and does not assign the root client. The minted token uses audience `https://management.azure.com`, `tid` of the configured tenant, and `oid` of that user, so `IsRoot` is false. A repeat call with the same seed name returns the stored token and subscription id. Owner on that subscription does not grant blob data actions or Key Vault `getSecret`. Directory lists require a directory role or the process root token ([services/entra.md](services/entra.md)).
 - Other access/refresh tokens are SHA-256 hashed and looked up in `access_tokens` / refresh tables. A refresh token stays on the audience it was issued for.
-- `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` with `requested_token_use=on_behalf_of` exchanges a live access token whose `aud` is `https://management.azure.com` or `https://management.core.windows.net` for `https://vault.azure.net` or `https://storage.azure.com` only. See [services/entra.md](services/entra.md).
+- `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` with `requested_token_use=on_behalf_of` exchanges a live access token for `https://vault.azure.net` or `https://storage.azure.com` only when every `aud` value is `https://management.azure.com` or `https://management.core.windows.net`. A mixed audience does not pass. `client_secret` and `client_assertion` are not required. This grant does not perform Entra confidential-client on-behalf-of. See [services/entra.md](services/entra.md).
 - Directory user passwords and Graph `addPassword` client secrets are stored as bcrypt. Legacy unsalted SHA-256 hex still verifies for older seeds.
 - Missing or invalid Bearer credentials return Azure ARM `AuthenticationFailed` (HTTP 401).
 - Storage SAS that fails HMAC, expiry, or `sp` checks returns HTTP 403 `AuthenticationFailed`. Shared Key with a missing account stays HTTP 404 `AccountNotFound`.
@@ -62,11 +62,15 @@ Noctaxris-AZ fails closed. Defaults favor a loopback lab on a single laptop.
   and IMDS `/metadata/identity/oauth2/token`
   (IMDS still requires Metadata, a known identity, and a loopback/link-local peer
   or a peer in `NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR` when that list is set;
+  a CIDR that matches every address is rejected at startup;
   other RFC1918 peers are denied even when Host is the metadata address).
 - Azure CLI and azure-core based SDKs require HTTPS for Bearer. Cleartext HTTP on `:4599` is not a supported client path when those tools must work.
 - Host rewrite (`*.vault.azure.net`, `*.blob.core.windows.net`, `*.azconfig.io`, …) only remaps the path. Authn/authz still apply on the rewritten path (Shared Key account must match, SAS HMAC, or Bearer audience plus data-plane RBAC). The Host label wins over a conflicting lab path prefix so Host spoofing cannot switch vault/account. Loopback Host is never rewritten.
 - ACR Registry `/v2/` and `/oauth2/token` skip the ARM Bearer envelope so handlers
   can return Docker `WWW-Authenticate`; registry auth + RBAC still apply.
+  `/oauth2/token` mints `aud` `https://containerregistry.azure.net` only.
+  `service` must be omitted or that registry name. A caller-supplied `service`
+  cannot store an access token for Azure Resource Manager, Key Vault, Storage, or Graph.
 - Nested image pulls fail closed unless allowlisted (`NOCTAXRIS_AZ_IMAGE_PULL_ALLOWLIST`).
 
 ## Example root refusal

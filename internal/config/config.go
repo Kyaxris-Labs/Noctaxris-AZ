@@ -137,6 +137,7 @@ func LoadFromEnv() (Config, error) {
 
 // parseIMDSTrustedCIDRs splits a comma-separated CIDR list.
 // Empty input returns nil. A bare IP or any other invalid entry fails the whole list.
+// A prefix length of 0 matches every address and is rejected.
 func parseIMDSTrustedCIDRs(raw string) ([]*net.IPNet, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -155,6 +156,12 @@ func parseIMDSTrustedCIDRs(raw string) ([]*net.IPNet, error) {
 		_, network, err := net.ParseCIDR(cidr)
 		if err != nil {
 			return nil, fmt.Errorf("%s: invalid CIDR %q: %w", EnvIMDSTrustedCIDR, cidr, err)
+		}
+		// IPMask.Size reports (0, 32) or (0, 128) for prefix length 0.
+		// (0, 0) is a non-canonical mask, which ParseCIDR does not produce.
+		ones, bits := network.Mask.Size()
+		if ones == 0 && bits > 0 {
+			return nil, fmt.Errorf("%s: the network %q must not match every address", EnvIMDSTrustedCIDR, cidr)
 		}
 		nets = append(nets, network)
 	}

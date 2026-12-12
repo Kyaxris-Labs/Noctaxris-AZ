@@ -2,11 +2,13 @@ package acr_test
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -254,6 +256,99 @@ func TestV2MissingDigest404(t *testing.T) {
 	if hr.StatusCode != http.StatusNotFound {
 		t.Fatalf("missing manifest %d", hr.StatusCode)
 	}
+}
+
+func TestV2Oauth2TokenRejectsForeignService(t *testing.T) {
+	st := openStore(t)
+	defer st.Close()
+	h := v2Handler(t, st)
+	mux := http.NewServeMux()
+	h.Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	foreign := []string{
+		"https://management.azure.com",
+		"https://management.core.windows.net",
+		"https://vault.azure.net",
+		"https://storage.azure.com",
+		"https://graph.microsoft.com",
+		"containerregistry.azure.net.evil.example",
+	}
+	for _, service := range foreign {
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/oauth2/token?service="+url.QueryEscape(service), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer tok")
+		res := mustDo(t, req)
+		raw, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != http.StatusBadRequest {
+			t.Fatalf("service %s status %d %s", service, res.StatusCode, raw)
+		}
+		if strings.Contains(string(raw), "access_token") {
+			t.Fatalf("service %s minted %s", service, raw)
+		}
+	}
+
+	post, err := http.NewRequest(http.MethodPost, srv.URL+"/oauth2/token", strings.NewReader("service="+url.QueryEscape("https://management.azure.com")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	post.Header.Set("Authorization", "Bearer tok")
+	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	pres := mustDo(t, post)
+	praw, _ := io.ReadAll(pres.Body)
+	pres.Body.Close()
+	if pres.StatusCode != http.StatusBadRequest || strings.Contains(string(praw), "access_token") {
+		t.Fatalf("post service status %d %s", pres.StatusCode, praw)
+	}
+
+	for _, service := range []string{"", "containerregistry.azure.net", "https://containerregistry.azure.net", "https://containerregistry.azure.net/"} {
+		u := srv.URL + "/oauth2/token"
+		if service != "" {
+			u += "?service=" + url.QueryEscape(service)
+		}
+		req, err := http.NewRequest(http.MethodGet, u, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer tok")
+		res := mustDo(t, req)
+		raw, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("service %q status %d %s", service, res.StatusCode, raw)
+		}
+		var body struct {
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil || body.Token == "" {
+			t.Fatalf("service %q body %s", service, raw)
+		}
+		if aud := jwtAudience(t, body.Token); aud != authn.AudienceACR {
+			t.Fatalf("service %q aud %q", service, aud)
+		}
+	}
+}
+
+func jwtAudience(t *testing.T, token string) string {
+	t.Helper()
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("token parts %d", len(parts))
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		t.Fatal(err)
+	}
+	aud, _ := claims["aud"].(string)
+	return aud
 }
 
 func TestV2Oauth2TokenAcceptedOnV2(t *testing.T) {

@@ -180,4 +180,38 @@ func TestIMDSTrustedCIDRAllowlist(t *testing.T) {
 	if strings.Contains(body, "api-version is required") {
 		t.Fatalf("api-version consulted before metadata header: %s", body)
 	}
+
+	_, slash24, err := net.ParseCIDR("192.168.5.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.TrustedCIDRs = []*net.IPNet{slash24}
+	expect(mintPath, "192.168.5.10:1234", "127.0.0.1:4599", "true", http.StatusOK)
+	outside := expect(mintPath, "192.168.6.10:9", "169.254.169.254", "true", http.StatusForbidden)
+	if strings.Contains(outside.Body.String(), "192.168.5.0/24") {
+		t.Fatalf("deny echoed trusted CIDR: %s", outside.Body.String())
+	}
+	expect(mintPath, "10.0.0.5:9", "169.254.169.254", "true", http.StatusForbidden)
+	expect(mintPath, "[::ffff:192.168.5.10]:9", "127.0.0.1:4599", "true", http.StatusOK)
+
+	spoof := httptest.NewRequest(http.MethodGet, mintPath, nil)
+	spoof.Header.Set("Metadata", "true")
+	spoof.Header.Set("X-Forwarded-For", "192.168.5.10")
+	spoof.RemoteAddr = "203.0.113.10:9"
+	spoof.Host = "169.254.169.254"
+	srec := httptest.NewRecorder()
+	mux.ServeHTTP(srec, spoof)
+	if srec.Code != http.StatusForbidden {
+		t.Fatalf("X-Forwarded-For status=%d body=%s", srec.Code, srec.Body.String())
+	}
+	if strings.Contains(srec.Body.String(), "192.168.5.0/24") {
+		t.Fatalf("deny echoed trusted CIDR: %s", srec.Body.String())
+	}
+
+	h.TrustedCIDRs = []*net.IPNet{nil}
+	expect(mintPath, "192.168.5.10:1234", "169.254.169.254", "true", http.StatusForbidden)
+	h.TrustedCIDRs = []*net.IPNet{nil, slash24}
+	expect(mintPath, "192.168.5.10:1234", "127.0.0.1:4599", "true", http.StatusOK)
+	expect(mintPath, "[fe80::1%eth0]:9", "169.254.169.254", "true", http.StatusForbidden)
+	expect(mintPath, "[::1]", "169.254.169.254", "true", http.StatusForbidden)
 }

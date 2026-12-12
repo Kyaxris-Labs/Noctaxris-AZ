@@ -2,9 +2,14 @@
 
 ## Unreleased
 
-- `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` with `requested_token_use=on_behalf_of` exchanges a live access token whose audience is `https://management.azure.com` or `https://management.core.windows.net` for `https://vault.azure.net` or `https://storage.azure.com` only. The new refresh token is bound to that audience. An existing refresh token still cannot change audience.
-- `NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR` is an optional comma-separated CIDR list. A peer in that list may mint `GET /metadata/identity/oauth2/token` in addition to loopback and link-local. Empty keeps the previous peer rule. A bare IP or any other invalid entry fails startup. The check uses `RemoteAddr`. `169.254.169.254` is not bound.
-- Event Grid subscription create stores `properties.filter`. `includedEventTypes` is applied before webhook delivery. Omitted, empty, or `All` accepts every event. Any other list posts only exact `eventType` matches. A miss is not delivered and is not an error. Advanced filters and subject filters are not applied.
+## 1.6.0
+
+Minor after 1.5.2: ARM access-token exchange for Key Vault and Storage, Event Grid subscription filters, and an optional IMDS trusted peer list. Docker Hub: `kyaxris/noctaxris-az` (`1.6.0`, `1.6`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
+
+- `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` with `requested_token_use=on_behalf_of` exchanges a live access token for `https://vault.azure.net` or `https://storage.azure.com` only when every `aud` value is `https://management.azure.com` or `https://management.core.windows.net`. A mixed audience does not pass. The new refresh token is bound to that audience. An existing refresh token still cannot change audience. `client_secret` and `client_assertion` are not required. This grant does not perform Entra confidential-client on-behalf-of.
+- `NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR` is an optional comma-separated CIDR list. A peer in that list may mint `GET /metadata/identity/oauth2/token` in addition to loopback and link-local. Empty keeps the previous peer rule. A bare IP, a prefix that matches every address (`0.0.0.0/0`, `::/0`), or any other invalid entry fails startup. The check uses `RemoteAddr`. `169.254.169.254` is not bound.
+- Registry `/oauth2/token` mints `aud` `https://containerregistry.azure.net` only. `service` must be omitted, `containerregistry.azure.net`, or `https://containerregistry.azure.net`. Any other `service` is HTTP 400 and does not mint, so the endpoint cannot store an Azure Resource Manager, Key Vault, Storage, or Graph access token.
+- Event Grid subscription create stores `properties.filter` and applies it before webhook delivery. `includedEventTypes`, when set, must be a JSON array of strings. A string, a null element, or another JSON type is HTTP 400 and is not stored. `includedEventTypes` omitted, empty, or `All` accepts every event type. Any other list posts only exact `eventType` matches. `subjectBeginsWith` and `subjectEndsWith` are applied, case-insensitive unless `isSubjectCaseSensitive` is true. A miss is not delivered and is not an error. A filter that is not a JSON object, does not parse, or sets a non-empty `advancedFilters` array is rejected and is not stored. A filter that does not parse does not deliver.
 
 ## 1.5.2
 

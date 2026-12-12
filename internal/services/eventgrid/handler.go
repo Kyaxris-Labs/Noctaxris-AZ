@@ -93,7 +93,10 @@ func (h *Handler) putSub(w http.ResponseWriter, r *http.Request) {
 			Filter json.RawMessage `json:"filter"`
 		} `json:"properties"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+		azerrors.BadRequest(w, "invalid subscription body")
+		return
+	}
 	dest := body.Properties.Destination.Properties.EndpointURL
 	if dest != "" {
 		if err := handshakeWebhook(dest, ""); err != nil {
@@ -101,7 +104,11 @@ func (h *Handler) putSub(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	filterJSON := filterJSONFromBody(body.Properties.Filter)
+	filterJSON, err := filterJSONFromBody(body.Properties.Filter)
+	if err != nil {
+		azerrors.BadRequest(w, err.Error())
+		return
+	}
 	if err := h.Store.UpsertEventGridSubscription(topic, name, dest, filterJSON); err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return

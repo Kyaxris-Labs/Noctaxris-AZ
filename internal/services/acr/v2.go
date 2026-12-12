@@ -283,7 +283,11 @@ func (h *Handler) oauth2Token(w http.ResponseWriter, r *http.Request) {
 	if service == "" {
 		service = acrServiceName
 	}
-	token, expiresIn, err := h.mintRegistryToken(p, service, scope)
+	if !registryServiceAllowed(service) {
+		writeRegistryError(w, http.StatusBadRequest, "DENIED", "service must be containerregistry.azure.net")
+		return
+	}
+	token, expiresIn, err := h.mintRegistryToken(p, scope)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
@@ -296,19 +300,24 @@ func (h *Handler) oauth2Token(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) mintRegistryToken(p authn.Principal, service, scope string) (string, int, error) {
+func registryServiceAllowed(service string) bool {
+	switch authn.NormalizeAudience(service) {
+	case authn.NormalizeAudience(authn.AudienceACR), authn.AudienceACRService:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *Handler) mintRegistryToken(p authn.Principal, scope string) (string, int, error) {
 	const expiresIn = 3600
 	exp := time.Now().UTC().Add(time.Duration(expiresIn) * time.Second)
 	kid, priv, err := h.Store.EnsureEntraSigningKey()
 	if err != nil {
 		return "", 0, err
 	}
-	aud := service
-	if aud == acrServiceName {
-		aud = authn.AudienceACR
-	}
 	claims := map[string]any{
-		"aud":   aud,
+		"aud":   authn.AudienceACR,
 		"iss":   "http://127.0.0.1:4599/oauth2/token",
 		"iat":   time.Now().UTC().Unix(),
 		"nbf":   time.Now().UTC().Unix(),

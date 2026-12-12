@@ -57,6 +57,33 @@ func TestLoadFromEnvIMDSTrustedCIDR(t *testing.T) {
 		t.Fatal("192.168.1.9 matched 10.8.0.0/16")
 	}
 
+	t.Setenv(EnvIMDSTrustedCIDR, "10.0.0.0/8, 10.8.0.0/16")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.IMDSTrustedCIDRs) != 2 {
+		t.Fatalf("len=%d", len(cfg.IMDSTrustedCIDRs))
+	}
+	if got := cfg.IMDSTrustedCIDRs[0].String(); got != "10.0.0.0/8" {
+		t.Fatalf("first CIDR %s", got)
+	}
+	if got := cfg.IMDSTrustedCIDRs[1].String(); got != "10.8.0.0/16" {
+		t.Fatalf("10.8.0.0/16 parse got %s", got)
+	}
+
+	for _, bad := range []string{"0.0.0.0/0", "::/0", "10.8.0.0/16,0.0.0.0/0", "10.0.0.0/8,::/0"} {
+		t.Setenv(EnvIMDSTrustedCIDR, bad)
+		_, err := LoadFromEnv()
+		if err == nil {
+			t.Fatalf("LoadFromEnv accepted %q", bad)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, EnvIMDSTrustedCIDR) || !strings.Contains(msg, "must not match every address") {
+			t.Fatalf("LoadFromEnv(%q) error = %v", bad, err)
+		}
+	}
+
 	for _, bad := range []string{"10.8.0.1", "not-a-cidr", "10.8.0.0/16,not-a-cidr", "10.8.0.0/16,10.8.0.1"} {
 		t.Setenv(EnvIMDSTrustedCIDR, bad)
 		_, err := LoadFromEnv()
