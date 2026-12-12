@@ -90,6 +90,7 @@ func (h *Handler) putSub(w http.ResponseWriter, r *http.Request) {
 					EndpointURL string `json:"endpointUrl"`
 				} `json:"properties"`
 			} `json:"destination"`
+			Filter json.RawMessage `json:"filter"`
 		} `json:"properties"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
@@ -100,7 +101,8 @@ func (h *Handler) putSub(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := h.Store.UpsertEventGridSubscription(topic, name, dest, "{}"); err != nil {
+	filterJSON := filterJSONFromBody(body.Properties.Filter)
+	if err := h.Store.UpsertEventGridSubscription(topic, name, dest, filterJSON); err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
@@ -143,13 +145,17 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 	}
 	delivered := false
 	for _, sub := range subs {
+		body, ok := subscriptionDelivery(raw, sub.FilterJSON)
+		if !ok {
+			continue
+		}
 		if sub.DestinationURL == "" {
 			continue
 		}
 		if err := httpegress.Allowed(sub.DestinationURL); err != nil {
 			continue
 		}
-		req, err := http.NewRequest(http.MethodPost, sub.DestinationURL, bytes.NewReader(raw))
+		req, err := http.NewRequest(http.MethodPost, sub.DestinationURL, bytes.NewReader(body))
 		if err != nil {
 			continue
 		}

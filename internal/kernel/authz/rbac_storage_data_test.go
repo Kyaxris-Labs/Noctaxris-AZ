@@ -89,3 +89,50 @@ func TestAcrPullDoesNotGrantRegistriesReadAlone(t *testing.T) {
 		t.Fatal("Reader must not pull")
 	}
 }
+
+func TestBlobReadAtAccountScopeIgnoresContainerAssignment(t *testing.T) {
+	account := "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/acct"
+	container := account + "/blobServices/default/containers/archive"
+	blobRead := "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read"
+	role := authz.RoleStorageBlobDataReader
+	principal := "blob-reader"
+
+	childOnly := memStore{byScope: map[string][]authz.Assignment{
+		container: {{PrincipalID: principal, RoleDefinitionID: role, Scope: container}},
+	}}
+	if ok, err := (&authz.Evaluator{Assignments: childOnly}).Evaluate(principal, false, blobRead, account); err != nil || ok {
+		t.Fatalf("container assignment must not authorize account scope: ok=%v err=%v", ok, err)
+	}
+
+	accountOnly := memStore{byScope: map[string][]authz.Assignment{
+		account: {{PrincipalID: principal, RoleDefinitionID: role, Scope: account}},
+	}}
+	if ok, err := (&authz.Evaluator{Assignments: accountOnly}).Evaluate(principal, false, blobRead, account); err != nil || !ok {
+		t.Fatalf("account assignment must authorize account scope: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestListKeysAllowsContributorDeniesReaderAndBlobDataReader(t *testing.T) {
+	scope := "/subscriptions/s/resourceGroups/rg"
+	store := memStore{byScope: map[string][]authz.Assignment{
+		scope: {
+			{PrincipalID: "contrib", RoleDefinitionID: authz.RoleContributor, Scope: scope},
+			{PrincipalID: "reader", RoleDefinitionID: authz.RoleReader, Scope: scope},
+			{PrincipalID: "bread", RoleDefinitionID: authz.RoleStorageBlobDataReader, Scope: scope},
+		},
+	}}
+	ev := &authz.Evaluator{Assignments: store}
+	storageKeys := "Microsoft.Storage/storageAccounts/listKeys/action"
+	cosmosKeys := "Microsoft.DocumentDB/databaseAccounts/listKeys/action"
+	for _, act := range []string{storageKeys, cosmosKeys} {
+		if ok, err := ev.Evaluate("contrib", false, act, scope); err != nil || !ok {
+			t.Fatalf("Contributor must allow %s: ok=%v err=%v", act, ok, err)
+		}
+		if ok, err := ev.Evaluate("reader", false, act, scope); err != nil || ok {
+			t.Fatalf("Reader must deny %s: ok=%v err=%v", act, ok, err)
+		}
+	}
+	if ok, err := ev.Evaluate("bread", false, storageKeys, scope); err != nil || ok {
+		t.Fatal("Storage Blob Data Reader must not list storage account keys")
+	}
+}

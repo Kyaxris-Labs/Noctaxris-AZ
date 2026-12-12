@@ -1,9 +1,11 @@
 package managedidentity_test
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/config"
@@ -70,6 +72,16 @@ func TestIMDSHostGateAndEmptyRemoteAddr(t *testing.T) {
 		t.Fatalf("RFC1918 peer must not mint even with metadata Host status=%d body=%s", okRec.Code, okRec.Body.String())
 	}
 
+	rfc1918 := httptest.NewRequest(http.MethodGet, path, nil)
+	rfc1918.Header.Set("Metadata", "true")
+	rfc1918.RemoteAddr = "192.168.1.9:1234"
+	rfc1918.Host = "169.254.169.254"
+	rrec := httptest.NewRecorder()
+	mux.ServeHTTP(rrec, rfc1918)
+	if rrec.Code != http.StatusForbidden {
+		t.Fatalf("192.168 peer status=%d body=%s", rrec.Code, rrec.Body.String())
+	}
+
 	linkLocal := httptest.NewRequest(http.MethodGet, path, nil)
 	linkLocal.Header.Set("Metadata", "true")
 	linkLocal.RemoteAddr = "169.254.1.2:9"
@@ -88,5 +100,84 @@ func TestIMDSHostGateAndEmptyRemoteAddr(t *testing.T) {
 	mux.ServeHTTP(lrec, loopback)
 	if lrec.Code != http.StatusOK {
 		t.Fatalf("loopback peer status=%d body=%s", lrec.Code, lrec.Body.String())
+	}
+}
+
+func TestIMDSTrustedCIDRAllowlist(t *testing.T) {
+	dir := t.TempDir()
+	key, err := store.LoadOrCreateMasterKey(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "data"), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.UpsertManagedIdentity("s", "rg", "mi1", "eastus", "pid-1", "cid-1"); err != nil {
+		t.Fatal(err)
+	}
+	_, network, err := net.ParseCIDR("10.8.0.0/16")
+	if err != nil {
+		t.Fatal(err)
+	}
+	es := &entra.Service{Store: st, TenantID: config.DefaultTenantID, PublicBase: "http://127.0.0.1:4599"}
+	h := &managedidentity.Handler{
+		Store:        st,
+		Auth:         &authn.Authenticator{RootClientID: "root", RootAccessToken: "root-token", Tokens: st, JWT: es},
+		Authz:        &authz.Evaluator{Assignments: st},
+		Entra:        es,
+		TrustedCIDRs: []*net.IPNet{},
+	}
+	mux := http.NewServeMux()
+	h.Register(mux)
+
+	mintPath := "/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/&client_id=cid-1"
+	noVersionPath := "/metadata/identity/oauth2/token?resource=https://management.azure.com/&client_id=cid-1"
+
+	serve := func(path, remote, host, metadata string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if metadata != "" {
+			req.Header.Set("Metadata", metadata)
+		}
+		req.RemoteAddr = remote
+		req.Host = host
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	expect := func(path, remote, host, metadata string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := serve(path, remote, host, metadata)
+		if rec.Code != want {
+			t.Fatalf("remote=%s host=%s metadata=%q status=%d want=%d body=%s", remote, host, metadata, rec.Code, want, rec.Body.String())
+		}
+		return rec
+	}
+
+	expect(mintPath, "10.8.1.4:1234", "127.0.0.1:4599", "true", http.StatusForbidden)
+	expect(mintPath, "10.1.2.3:9", "169.254.169.254", "true", http.StatusForbidden)
+	expect(mintPath, "192.168.1.9:1234", "169.254.169.254", "true", http.StatusForbidden)
+	expect(mintPath, "127.0.0.1:9", "127.0.0.1:4599", "true", http.StatusOK)
+	expect(mintPath, "169.254.1.2:9", "169.254.169.254", "true", http.StatusOK)
+
+	h.TrustedCIDRs = []*net.IPNet{network}
+
+	expect(mintPath, "10.8.1.4:1234", "127.0.0.1:4599", "true", http.StatusOK)
+	expect(mintPath, "192.168.1.9:1234", "169.254.169.254", "true", http.StatusForbidden)
+	expect(mintPath, "10.0.0.5:9", "169.254.169.254", "true", http.StatusForbidden)
+	expect(mintPath, "127.0.0.1:9", "127.0.0.1:4599", "true", http.StatusOK)
+	expect(mintPath, "169.254.1.2:9", "169.254.169.254", "true", http.StatusOK)
+	expect(mintPath, "", "169.254.169.254", "true", http.StatusForbidden)
+	expect(mintPath, "10.8.1.4:1234", "169.254.169.254", "True", http.StatusBadRequest)
+
+	missing := expect(noVersionPath, "10.8.1.4:1234", "169.254.169.254", "", http.StatusBadRequest)
+	body := missing.Body.String()
+	if !strings.Contains(body, "Required metadata header not specified") {
+		t.Fatalf("missing metadata body=%s", body)
+	}
+	if strings.Contains(body, "api-version is required") {
+		t.Fatalf("api-version consulted before metadata header: %s", body)
 	}
 }

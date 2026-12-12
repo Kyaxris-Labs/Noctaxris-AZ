@@ -21,14 +21,16 @@ mint requires exactly one system-assigned identity.
 Tokens are RS256 lab JWTs accepted as ARM Bearer. Response fields follow the
 IMDS shape (`expires_in`/`expires_on`/`not_before` as strings).
 
-Path is on the API listener. Mint allows loopback or link-local peers only. An RFC1918
-peer is denied even when `Host` is `169.254.169.254` (or `metadata` / `metadata.azure.com`).
+Path is on the API listener. Mint allows a loopback or link-local peer. A peer inside
+`NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR` may mint too (comma-separated CIDRs; default empty).
+An address outside that list, including other RFC1918 peers, is denied even when `Host`
+is `169.254.169.254` (or `metadata` / `metadata.azure.com`).
 Empty `RemoteAddr` fails closed. Other remote addresses receive HTTP 403.
 
 ## Authz / authn
 
 - ARM routes: Bearer + RBAC (`Microsoft.ManagedIdentity/...`)
-- IMDS: no Bearer; Metadata header; known identity; loopback or link-local peer
+- IMDS: no Bearer; Metadata header; known identity; loopback, link-local, or trusted-CIDR peer
 
 ## Detailed actions
 
@@ -44,7 +46,7 @@ Empty `RemoteAddr` fails closed. Other remote addresses receive HTTP 403.
 
 ## Emulator limits
 
-- IMDS shares the ARM HTTP port; mint is limited to loopback / link-local peers and known identities
+- IMDS shares the ARM HTTP port; mint is limited to loopback / link-local peers (plus `NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR` when set) and known identities
 - Soft-delete / recover not applicable
 
 ## Deferred depth

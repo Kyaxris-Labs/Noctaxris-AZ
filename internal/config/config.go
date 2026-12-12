@@ -20,6 +20,7 @@ const (
 	EnvLogsInject             = "NOCTAXRIS_AZ_LOGS_INJECT"
 	EnvDefenderInject         = "NOCTAXRIS_AZ_DEFENDER_INJECT"
 	EnvStripProduct           = "NOCTAXRIS_AZ_STRIP_PRODUCT"
+	EnvIMDSTrustedCIDR        = "NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR"
 	EnvPublicURL              = "NOCTAXRIS_AZ_PUBLIC_URL"
 	EnvTLSAuto                = "NOCTAXRIS_AZ_TLS_AUTO"
 
@@ -79,6 +80,9 @@ type Config struct {
 	DefenderInject bool
 	// StripProduct hides product-branded ops paths and display labels (default off).
 	StripProduct bool
+	// IMDSTrustedCIDRs are extra RemoteAddr networks that may mint IMDS tokens.
+	// Nil when NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR is empty. Loopback and link-local stay allowed.
+	IMDSTrustedCIDRs []*net.IPNet
 }
 
 // LoadFromEnv reads configuration from the process environment.
@@ -123,7 +127,38 @@ func LoadFromEnv() (Config, error) {
 	if err := ValidateCloudHostsListen(cfg); err != nil {
 		return Config{}, err
 	}
+	nets, err := parseIMDSTrustedCIDRs(os.Getenv(EnvIMDSTrustedCIDR))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.IMDSTrustedCIDRs = nets
 	return cfg, nil
+}
+
+// parseIMDSTrustedCIDRs splits a comma-separated CIDR list.
+// Empty input returns nil. A bare IP or any other invalid entry fails the whole list.
+func parseIMDSTrustedCIDRs(raw string) ([]*net.IPNet, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	nets := make([]*net.IPNet, 0, len(parts))
+	for _, part := range parts {
+		cidr := strings.TrimSpace(part)
+		if cidr == "" {
+			return nil, fmt.Errorf("%s: empty CIDR entry", EnvIMDSTrustedCIDR)
+		}
+		if !strings.Contains(cidr, "/") {
+			return nil, fmt.Errorf("%s: %q must use CIDR notation such as 10.8.0.0/16", EnvIMDSTrustedCIDR, cidr)
+		}
+		_, network, err := net.ParseCIDR(cidr)
+		if err != nil {
+			return nil, fmt.Errorf("%s: invalid CIDR %q: %w", EnvIMDSTrustedCIDR, cidr, err)
+		}
+		nets = append(nets, network)
+	}
+	return nets, nil
 }
 
 func getenv(key, fallback string) string {

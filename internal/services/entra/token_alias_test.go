@@ -73,8 +73,21 @@ func TestTokenAliasesDeviceRefreshAndWIF(t *testing.T) {
 	}
 	var oboBody map[string]any
 	_ = json.Unmarshal(obo.Body.Bytes(), &oboBody)
-	if oboBody["error"] != "unsupported_grant_type" {
+	if oboBody["error"] != "invalid_grant" {
 		t.Fatalf("obo error=%#v", oboBody)
+	}
+	if _, minted := oboBody["access_token"]; minted {
+		t.Fatalf("unknown assertion minted a token: %#v", oboBody)
+	}
+	missingAssertion := tokenPOST(t, mux, "/common/oauth2/v2.0/token",
+		"grant_type="+url.QueryEscape("urn:ietf:params:oauth:grant-type:jwt-bearer"))
+	if missingAssertion.Code != http.StatusBadRequest {
+		t.Fatalf("missing assertion status=%d body=%s", missingAssertion.Code, missingAssertion.Body.String())
+	}
+	var missingBody map[string]any
+	_ = json.Unmarshal(missingAssertion.Body.Bytes(), &missingBody)
+	if missingBody["error"] != "invalid_grant" {
+		t.Fatalf("missing assertion error=%#v", missingBody)
 	}
 
 	dc := tokenPOST(t, mux, "/common/oauth2/v2.0/devicecode", "client_id=sp-lab-1")

@@ -38,11 +38,12 @@ func (s *Server) registerIdentity() {
 	}).Mount(s.mux)
 
 	(&managedidentity.Handler{
-		Store:    s.store,
-		Auth:     s.authn,
-		Authz:    s.authz,
-		Entra:    es,
-		TenantID: s.cfg.TenantID,
-		AuditNow: s.effectiveNow,
+		Store:        s.store,
+		Auth:         s.authn,
+		Authz:        s.authz,
+		Entra:        es,
+		TenantID:     s.cfg.TenantID,
+		AuditNow:     s.effectiveNow,
+		TrustedCIDRs: s.cfg.IMDSTrustedCIDRs,
 	}).Register(s.mux)
 }

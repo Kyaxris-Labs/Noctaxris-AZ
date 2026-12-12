@@ -27,6 +27,9 @@ type Handler struct {
 	Entra    *entra.Service
 	TenantID string
 	AuditNow func() time.Time
+	// TrustedCIDRs are optional extra peer networks from NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR.
+	// Nil or empty adds no peers beyond loopback and link-local.
+	TrustedCIDRs []*net.IPNet
 }
 
 // Register mounts Managed Identity routes.
@@ -145,7 +148,7 @@ func (h *Handler) imdsToken(w http.ResponseWriter, r *http.Request) {
 		writeIMDSError(w, http.StatusBadRequest, "bad_request_102", "Required metadata header not specified")
 		return
 	}
-	if !imdsTokenMintAllowed(r) {
+	if !imdsTokenMintAllowed(r, h.TrustedCIDRs) {
 		writeIMDSError(w, http.StatusForbidden, "forbidden", "IMDS token mint requires a loopback or link-local peer")
 		return
 	}
@@ -334,9 +337,11 @@ func writeIMDSError(w http.ResponseWriter, code int, errCode, desc string) {
 	})
 }
 
-// imdsTokenMintAllowed gates mint on a shared listener: loopback or link-local peer only.
-// Metadata Host alone must not authorize RFC1918 peers (Host spoof). Empty RemoteAddr fails closed.
-func imdsTokenMintAllowed(r *http.Request) bool {
+// imdsTokenMintAllowed gates mint on the API listener.
+// Loopback and link-local unicast peers are allowed. trusted lists extra CIDRs
+// matched against RemoteAddr. The Host header is ignored. Empty RemoteAddr fails closed.
+// A nil or empty trusted list adds no peers.
+func imdsTokenMintAllowed(r *http.Request, trusted []*net.IPNet) bool {
 	if r == nil {
 		return false
 	}
@@ -344,7 +349,33 @@ func imdsTokenMintAllowed(r *http.Request) bool {
 	if ip == nil {
 		return false
 	}
-	return ip.IsLoopback() || ip.IsLinkLocalUnicast()
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+		return true
+	}
+	return peerInTrustedCIDRs(ip, trusted)
+}
+
+// peerInTrustedCIDRs reports whether ip is inside any trusted network.
+// ParseIP yields a 16-byte IPv4-mapped address; IPv4 CIDRs from ParseCIDR are 4 bytes.
+func peerInTrustedCIDRs(ip net.IP, nets []*net.IPNet) bool {
+	if ip == nil || len(nets) == 0 {
+		return false
+	}
+	candidates := []net.IP{ip}
+	if v4 := ip.To4(); v4 != nil && len(v4) != len(ip) {
+		candidates = append(candidates, v4)
+	}
+	for _, network := range nets {
+		if network == nil {
+			continue
+		}
+		for _, cand := range candidates {
+			if network.Contains(cand) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func imdsMetadataHost(host string) bool {

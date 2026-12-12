@@ -12,11 +12,12 @@ import (
 )
 
 const (
-	grantDeviceCode = "urn:ietf:params:oauth:grant-type:device_code"
-	grantOBO        = "urn:ietf:params:oauth:grant-type:jwt-bearer"
-	assertionType   = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
-	refreshTTL      = 24 * time.Hour
-	deviceTTL       = 15 * time.Minute
+	grantDeviceCode      = "urn:ietf:params:oauth:grant-type:device_code"
+	grantOBO             = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+	requestedTokenUseOBO = "on_behalf_of"
+	assertionType        = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+	refreshTTL           = 24 * time.Hour
+	deviceTTL            = 15 * time.Minute
 )
 
 func (s *Service) dispatchToken(w http.ResponseWriter, r *http.Request) {
@@ -40,7 +41,7 @@ func (s *Service) dispatchToken(w http.ResponseWriter, r *http.Request) {
 	case grantDeviceCode:
 		s.tokenDeviceCode(w, r)
 	case grantOBO:
-		azerrors.WriteOAuth(w, http.StatusBadRequest, "unsupported_grant_type", "On-Behalf-Of jwt-bearer is not implemented; use client_credentials with client_assertion for federation")
+		s.tokenOnBehalfOf(w, r)
 	default:
 		azerrors.WriteOAuth(w, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be client_credentials, password, refresh_token, or device_code")
 	}
@@ -182,6 +183,52 @@ func (s *Service) tokenPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeToken(w, r, u.ID, s.tokenAudience(r), true)
+}
+
+func (s *Service) tokenOnBehalfOf(w http.ResponseWriter, r *http.Request) {
+	assertion := strings.TrimSpace(r.Form.Get("assertion"))
+	if assertion == "" {
+		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_grant", "assertion is invalid or expired")
+		return
+	}
+	id, ok, err := s.Store.LookupAccessToken(authn.HashToken(assertion), s.now())
+	if err != nil {
+		azerrors.WriteOAuth(w, http.StatusInternalServerError, "server_error", err.Error())
+		return
+	}
+	if !ok || id == "" {
+		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_grant", "assertion is invalid or expired")
+		return
+	}
+	if strings.TrimSpace(r.Form.Get("requested_token_use")) != requestedTokenUseOBO {
+		azerrors.WriteOAuth(w, http.StatusBadRequest, "unsupported_grant_type", "requested_token_use must be on_behalf_of")
+		return
+	}
+	if !accessTokenAudienceIsARM(assertion) {
+		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_grant", "assertion audience must be Azure Resource Manager")
+		return
+	}
+	audience := s.tokenAudience(r)
+	switch audience {
+	case authn.AudienceVault, authn.AudienceStorage:
+		s.writeToken(w, r, id, audience, true)
+	default:
+		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_grant", "audience is not permitted")
+	}
+}
+
+func accessTokenAudienceIsARM(token string) bool {
+	_, claims, err := authn.DecodeJWTUnverified(token)
+	if err != nil {
+		return false
+	}
+	for _, aud := range authn.ClaimAudiences(claims) {
+		switch authn.NormalizeAudience(aud) {
+		case authn.NormalizeAudience(authn.AudienceARM), authn.NormalizeAudience(authn.AudienceARMLegacy):
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) tokenRefresh(w http.ResponseWriter, r *http.Request) {

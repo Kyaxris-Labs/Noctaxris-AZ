@@ -11,11 +11,12 @@ Status: **lab**
 
 - ARM topics and event subscriptions
 - `POST /eventgrid/{topic}/api/events` publish
+- `properties.filter.includedEventTypes` is stored and applied before delivery. Omitted, empty, or `All` accepts every event. Any other list posts only events whose `eventType` is an exact case-sensitive match, as a JSON array. A subscription with no match is not called. Publish still returns 200, and `delivered` is true only when at least one webhook POST succeeds.
 - Delivery only when `NOCTAXRIS_AZ_HTTP_EGRESS=1` and destination is allowlisted. Redirects are denied. DNS hostnames that resolve to private, loopback, link-local, or metadata addresses are denied (literal IPs and dial-time pin).
 
 ## Not implemented
 
-- Advanced filters; dead-letter storage destinations
+- Advanced filters and subject filters are not applied; dead-letter storage destinations
 
 ## CLI smoke
 

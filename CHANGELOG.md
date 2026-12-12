@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` with `requested_token_use=on_behalf_of` exchanges a live access token whose audience is `https://management.azure.com` or `https://management.core.windows.net` for `https://vault.azure.net` or `https://storage.azure.com` only. The new refresh token is bound to that audience. An existing refresh token still cannot change audience.
+- `NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR` is an optional comma-separated CIDR list. A peer in that list may mint `GET /metadata/identity/oauth2/token` in addition to loopback and link-local. Empty keeps the previous peer rule. A bare IP or any other invalid entry fails startup. The check uses `RemoteAddr`. `169.254.169.254` is not bound.
+- Event Grid subscription create stores `properties.filter`. `includedEventTypes` is applied before webhook delivery. Omitted, empty, or `All` accepts every event. Any other list posts only exact `eventType` matches. A miss is not delivered and is not an error. Advanced filters and subject filters are not applied.
+
 ## 1.5.2
 
 Patch after 1.5.1: Go module refresh. Docker Hub: `kyaxris/noctaxris-az` (`1.5.2`, `1.5`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
