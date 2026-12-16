@@ -230,6 +230,17 @@ func (s *Service) putRoleAssignment(w http.ResponseWriter, r *http.Request, scop
 	if principalType == "" {
 		principalType = "ServicePrincipal"
 	}
+	if !p.IsRoot && keyVaultAssignmentScope(scope) {
+		allowed, restricted, err := s.Store.RoleAssignmentAllowlist(p.ID, store.RoleAssignmentAllowlistKeyVault)
+		if err != nil {
+			azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
+			return
+		}
+		if restricted && !principalAllowed(allowed, principalID) {
+			azerrors.WriteARM(w, http.StatusForbidden, "AuthorizationFailed", "role assignment target is not permitted")
+			return
+		}
+	}
 	a := authz.Assignment{
 		ID:               id,
 		Scope:            scope,
@@ -307,4 +318,17 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func keyVaultAssignmentScope(scope string) bool {
+	return strings.Contains(strings.ToLower(scope), "/providers/microsoft.keyvault/vaults/")
+}
+
+func principalAllowed(allowed []string, principalID string) bool {
+	for _, id := range allowed {
+		if id == principalID {
+			return true
+		}
+	}
+	return false
 }

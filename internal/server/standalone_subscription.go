@@ -20,6 +20,8 @@ func (s *Server) registerLabStandalone() {
 		return
 	}
 	s.mux.HandleFunc("POST "+standaloneSubscriptionSeedPath, s.handleSeedStandaloneSubscription)
+	s.mux.HandleFunc("POST "+roleAssignmentAllowlistPath, s.handleRoleAssignmentAllowlist)
+	s.mux.HandleFunc("POST "+heldEventGridPath, s.handleHeldEventGridEvents)
 }
 
 func (s *Server) handleSeedStandaloneSubscription(w http.ResponseWriter, r *http.Request) {
@@ -56,13 +58,33 @@ func (s *Server) handleSeedStandaloneSubscription(w http.ResponseWriter, r *http
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", "Unable to seed the standalone subscription.")
 		return
 	}
+	refresh, err := s.ensureStandaloneRefresh(seeded)
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", "Unable to seed the standalone subscription.")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"subscriptionId":    seeded.SubscriptionID,
 		"tenantId":          seeded.TenantID,
 		"userId":            seeded.UserID,
 		"userPrincipalName": seeded.UserPrincipalName,
 		"accessToken":       seeded.AccessToken,
+		"refreshToken":      refresh,
 	})
+}
+
+func (s *Server) ensureStandaloneRefresh(seeded store.StandaloneSubscription) (string, error) {
+	if strings.TrimSpace(seeded.RefreshToken) != "" {
+		return seeded.RefreshToken, nil
+	}
+	if s.entra == nil {
+		return "", errors.New("standalone subscription: token issuer is not configured")
+	}
+	minted, err := s.entra.MintRefreshToken(seeded.UserID, authn.AudienceARM)
+	if err != nil {
+		return "", err
+	}
+	return s.store.SetStandaloneRefreshTokenIfEmpty(seeded.SeedName, minted)
 }
 
 func standaloneSeedName(r *http.Request) (string, error) {

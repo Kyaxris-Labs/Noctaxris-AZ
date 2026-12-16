@@ -44,7 +44,26 @@ CREATE TABLE IF NOT EXISTS standalone_subscriptions (
   user_id TEXT NOT NULL,
   user_principal_name TEXT NOT NULL,
   access_token TEXT NOT NULL,
-  role_assignment_id TEXT NOT NULL
+  role_assignment_id TEXT NOT NULL,
+  refresh_token TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS role_assignment_target_allowlist_writers (
+  writer_principal_id TEXT NOT NULL,
+  resource_type TEXT NOT NULL,
+  PRIMARY KEY (writer_principal_id, resource_type)
+);
+
+CREATE TABLE IF NOT EXISTS role_assignment_target_allowlists (
+  writer_principal_id TEXT NOT NULL,
+  resource_type TEXT NOT NULL,
+  allowed_principal_id TEXT NOT NULL,
+  PRIMARY KEY (writer_principal_id, resource_type, allowed_principal_id)
+);
+
+CREATE TABLE IF NOT EXISTS eventgrid_held_events (
+  topic TEXT PRIMARY KEY,
+  body TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS storage_accounts (

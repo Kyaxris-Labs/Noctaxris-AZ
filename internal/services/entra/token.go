@@ -1,6 +1,7 @@
 package entra
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -96,6 +97,20 @@ func (s *Service) writeToken(w http.ResponseWriter, r *http.Request, principalID
 		body["refresh_token"] = rt
 	}
 	writeJSON(w, http.StatusOK, body)
+}
+
+// MintRefreshToken stores an audience-bound refresh token and returns the raw value.
+func (s *Service) MintRefreshToken(principalID, audience string) (string, error) {
+	principalID = strings.TrimSpace(principalID)
+	audience = normalizeTokenAudience(audience)
+	if principalID == "" || audience == "" {
+		return "", fmt.Errorf("refresh token: principal and audience are required")
+	}
+	rt := store.RandomToken(32)
+	if err := s.Store.PutRefreshToken(authn.HashToken(rt), principalID, audience, s.now().Add(refreshTTL)); err != nil {
+		return "", err
+	}
+	return rt, nil
 }
 
 func (s *Service) tokenClientCredentials(w http.ResponseWriter, r *http.Request) {

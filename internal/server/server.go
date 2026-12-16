@@ -232,7 +232,7 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 			r.URL = &u
 		}
 
-		if r.URL.Path == standaloneSubscriptionSeedPath && !s.cfg.LabStandalone {
+		if !s.cfg.LabStandalone && (r.URL.Path == standaloneSubscriptionSeedPath || r.URL.Path == roleAssignmentAllowlistPath || r.URL.Path == heldEventGridPath) {
 			http.NotFound(w, r)
 			return
 		}

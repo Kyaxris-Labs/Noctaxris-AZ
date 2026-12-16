@@ -27,6 +27,7 @@ type StandaloneSubscription struct {
 	UserID            string
 	UserPrincipalName string
 	AccessToken       string
+	RefreshToken      string
 	RoleAssignmentID  string
 }
 
@@ -220,9 +221,9 @@ VALUES (?,?,?,?,?,?,?)`,
 
 func (s *Store) lookupStandaloneSubscription(name string) (StandaloneSubscription, bool, error) {
 	var out StandaloneSubscription
-	err := s.db.QueryRow(`SELECT seed_name, subscription_id, tenant_id, user_id, user_principal_name, access_token, role_assignment_id
+	err := s.db.QueryRow(`SELECT seed_name, subscription_id, tenant_id, user_id, user_principal_name, access_token, role_assignment_id, refresh_token
 FROM standalone_subscriptions WHERE seed_name = ?`, name).Scan(
-		&out.SeedName, &out.SubscriptionID, &out.TenantID, &out.UserID, &out.UserPrincipalName, &out.AccessToken, &out.RoleAssignmentID)
+		&out.SeedName, &out.SubscriptionID, &out.TenantID, &out.UserID, &out.UserPrincipalName, &out.AccessToken, &out.RoleAssignmentID, &out.RefreshToken)
 	if errors.Is(err, sql.ErrNoRows) {
 		return StandaloneSubscription{}, false, nil
 	}
@@ -233,6 +234,28 @@ FROM standalone_subscriptions WHERE seed_name = ?`, name).Scan(
 		return StandaloneSubscription{}, false, fmt.Errorf("seed standalone subscription: stored seed %s is incomplete", name)
 	}
 	return out, true, nil
+}
+
+// SetStandaloneRefreshTokenIfEmpty stores token when the seed row has none.
+// The returned value is the token that is stored after the update.
+func (s *Store) SetStandaloneRefreshTokenIfEmpty(name, token string) (string, error) {
+	name = strings.TrimSpace(name)
+	token = strings.TrimSpace(token)
+	if name == "" || token == "" {
+		return "", fmt.Errorf("standalone refresh token: name and token are required")
+	}
+	if _, err := s.db.Exec(`UPDATE standalone_subscriptions SET refresh_token = ? WHERE seed_name = ? AND refresh_token = ''`, token, name); err != nil {
+		return "", fmt.Errorf("standalone refresh token: %w", err)
+	}
+	var stored string
+	if err := s.db.QueryRow(`SELECT refresh_token FROM standalone_subscriptions WHERE seed_name = ?`, name).Scan(&stored); err != nil {
+		return "", fmt.Errorf("standalone refresh token: %w", err)
+	}
+	stored = strings.TrimSpace(stored)
+	if stored == "" {
+		return "", fmt.Errorf("standalone refresh token: seed %s has no refresh token", name)
+	}
+	return stored, nil
 }
 
 func (s *Store) allocateStandaloneID(reject func(string) bool) (string, error) {

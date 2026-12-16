@@ -168,13 +168,45 @@ func TestStandaloneSubscriptionSeedRootIsolationAndIdempotent(t *testing.T) {
 
 	again := postStandalone(t, h, cfg.RootAccessToken, []byte(`{"name":"home"}`))
 	second := decodeSeed(t, again)
-	if second.AccessToken != seeded.AccessToken || second.SubscriptionID != seeded.SubscriptionID {
+	if second.AccessToken != seeded.AccessToken || second.SubscriptionID != seeded.SubscriptionID || second.RefreshToken != seeded.RefreshToken {
 		t.Fatal("reseed rotated token or subscription")
+	}
+	if seeded.RefreshToken == "" || seeded.RefreshToken == seeded.AccessToken {
+		t.Fatal("refresh token missing")
+	}
+
+	refresh := tokenForm(t, h, cfg.TenantID, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {seeded.RefreshToken},
+	})
+	if refresh.Code != http.StatusOK {
+		t.Fatalf("refresh status=%d body=%s", refresh.Code, refresh.Body.String())
+	}
+	var refreshed struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.Unmarshal(refresh.Body.Bytes(), &refreshed); err != nil {
+		t.Fatal(err)
+	}
+	_, claims, err = authn.DecodeJWTUnverified(refreshed.AccessToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authn.ClaimString(claims, "aud") != authn.AudienceARM || authn.ClaimString(claims, "oid") != seeded.UserID {
+		t.Fatalf("refreshed claims aud=%q oid=%q", authn.ClaimString(claims, "aud"), authn.ClaimString(claims, "oid"))
+	}
+	switched := tokenForm(t, h, cfg.TenantID, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {seeded.RefreshToken},
+		"resource":      {authn.AudienceVault},
+	})
+	if switched.Code == http.StatusOK || !strings.Contains(switched.Body.String(), "invalid_grant") {
+		t.Fatalf("audience switch status=%d body=%s", switched.Code, switched.Body.String())
 	}
 
 	otherRec := postStandalone(t, h, cfg.RootAccessToken, []byte(`{"name":"other"}`))
 	other := decodeSeed(t, otherRec)
-	if other.SubscriptionID == seeded.SubscriptionID || other.AccessToken == seeded.AccessToken {
+	if other.SubscriptionID == seeded.SubscriptionID || other.AccessToken == seeded.AccessToken || other.RefreshToken == seeded.RefreshToken {
 		t.Fatal("second seed name reused the first subscription")
 	}
 }
@@ -185,6 +217,7 @@ type seedBody struct {
 	UserID            string `json:"userId"`
 	UserPrincipalName string `json:"userPrincipalName"`
 	AccessToken       string `json:"accessToken"`
+	RefreshToken      string `json:"refreshToken"`
 }
 
 func decodeSeed(t *testing.T, rec *httptest.ResponseRecorder) seedBody {
@@ -231,6 +264,15 @@ func standaloneServerStore(t *testing.T, enabled bool) (*server.Server, config.C
 		t.Fatal(err)
 	}
 	return server.New(cfg, st, nil), cfg, st
+}
+
+func tokenForm(t *testing.T, h http.Handler, tenant string, form url.Values) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/"+tenant+"/oauth2/v2.0/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
 }
 
 func postStandalone(t *testing.T, h http.Handler, token string, body []byte) *httptest.ResponseRecorder {

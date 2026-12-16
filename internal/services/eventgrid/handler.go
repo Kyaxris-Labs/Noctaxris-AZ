@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/azerrors"
@@ -113,6 +114,7 @@ func (h *Handler) putSub(w http.ResponseWriter, r *http.Request) {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
+	h.deliverHeldEvents(topic, filterJSON, dest)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name": name, "type": "Microsoft.EventGrid/eventSubscriptions",
 		"properties": map[string]any{"provisioningState": "Succeeded"},
@@ -176,6 +178,36 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = h.Store.InsertEventGridEvent(topic, string(raw), delivered)
 	writeJSON(w, http.StatusOK, map[string]any{"delivered": delivered})
+}
+
+// deliverHeldEvents posts the stored batch when the subscription filter matches.
+// A miss is silent. Delivery uses the same egress check as an ordinary publish.
+func (h *Handler) deliverHeldEvents(topic, filterJSON, dest string) {
+	if h == nil || h.Store == nil || strings.TrimSpace(dest) == "" {
+		return
+	}
+	raw, ok, err := h.Store.GetHeldEventGridEvents(topic)
+	if err != nil || !ok {
+		return
+	}
+	body, match := subscriptionDelivery([]byte(raw), filterJSON)
+	if !match {
+		return
+	}
+	if err := httpegress.Allowed(dest); err != nil {
+		return
+	}
+	req, err := http.NewRequest(http.MethodPost, dest, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := httpegress.Client(5 * time.Second).Do(req)
+	if err != nil {
+		return
+	}
+	res.Body.Close()
+	_ = h.Store.InsertEventGridEvent(topic, string(body), true)
 }
 
 func (h *Handler) require(w http.ResponseWriter, r *http.Request, action string) bool {

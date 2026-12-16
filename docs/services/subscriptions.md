@@ -66,7 +66,7 @@ ARG `POST /providers/Microsoft.ResourceGraph/resources` evaluates `Microsoft.Res
 
 `NOCTAXRIS_AZ_LAB_STANDALONE` defaults off. `POST /_noctaxris-az/lab/subscriptions:seedStandalone` is then HTTP 404 before authentication and is not a public route. With the flag on, the route runs after bearer authentication and accepts only the root token.
 
-The body is `{"name":"<seed>"}`. An empty name uses `default`. The same name returns the same access token and subscription id. A different name creates another subscription.
+The body is `{"name":"<seed>"}`. An empty name uses `default`. The same name returns the same access token, refresh token, and subscription id. A different name creates another subscription. `refreshToken` is bound to `https://management.azure.com`. A `refresh_token` grant mints a new access token for that audience and rejects another `scope` or `resource`. An older row with no refresh token receives one on the next call.
 
 The seed stays in the configured tenant. It adds one directory user (not the seeded lab admin) and one Owner assignment at `/subscriptions/{newId}` only. Principal type is User. There is no directory role and the root client is not the assignee. The access token audience is `https://management.azure.com`, `tid` is the configured tenant, and `oid` is the new user, so the token is not root. `GET /subscriptions` with that token lists only that subscription. Reading the lab subscription, or a resource group in it, is denied. Blob data-plane calls and Key Vault `getSecret` stay on their existing handlers and are denied for this token. Directory reads are not part of this route. Those rules are in [entra.md](entra.md).
 
