@@ -1,11 +1,10 @@
 # Changelog
 
-## Unreleased
-
 ## 1.6.0
 
-Minor after 1.5.2: ARM access-token exchange for Key Vault and Storage, Event Grid subscription filters, an optional IMDS trusted peer list, a standalone refresh token, and opt-in assignment and Event Grid delivery controls. Docker Hub: `kyaxris/noctaxris-az` (`1.6.0`, `1.6`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
+Minor after 1.5.2: ARM access-token exchange for Key Vault and Storage, Event Grid subscription filters, an optional IMDS trusted peer list, a standalone refresh token, opt-in assignment and Event Grid delivery controls, and Go 1.27.5 for stdlib govulncheck clear. Docker Hub: `kyaxris/noctaxris-az` (`1.6.0`, `1.6`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
 
+- Toolchain: Go 1.27.5. Digest-pinned `golang:1.27.5-bookworm` (GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049, GO-2026-7051, GO-2026-7052).
 - `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` with `requested_token_use=on_behalf_of` exchanges a live access token for `https://vault.azure.net` or `https://storage.azure.com` only when every `aud` value is `https://management.azure.com` or `https://management.core.windows.net`. A mixed audience does not pass. The new refresh token is bound to that audience. An existing refresh token still cannot change audience. `client_secret` and `client_assertion` are not required. This grant does not perform Entra confidential-client on-behalf-of.
 - `NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR` is an optional comma-separated CIDR list. A peer in that list may mint `GET /metadata/identity/oauth2/token` in addition to loopback and link-local. Empty keeps the previous peer rule. A bare IP, a prefix that matches every address (`0.0.0.0/0`, `::/0`), or any other invalid entry fails startup. The check uses `RemoteAddr`. `169.254.169.254` is not bound.
 - Registry `/oauth2/token` mints `aud` `https://containerregistry.azure.net` only. `service` must be omitted, `containerregistry.azure.net`, or `https://containerregistry.azure.net`. Any other `service` is HTTP 400 and does not mint, so the endpoint cannot store an Azure Resource Manager, Key Vault, Storage, or Graph access token.

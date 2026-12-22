@@ -1,3 +1,3 @@
 module github.com/Kyaxris-Labs/Noctaxris-AZ/tests/sdk/go
 
-go 1.27.4
+go 1.27.5
