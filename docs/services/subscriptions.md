@@ -40,6 +40,8 @@ ARG `POST /providers/Microsoft.ResourceGraph/resources` evaluates `Microsoft.Res
 
 `GET .../Microsoft.Web/sites` also includes Function Apps from the functions table (`kind` `functionapp`) when those rows exist.
 
+`GET /subscriptions/{subscriptionId}/resources` returns the subscription's resource groups plus ARM-shaped records (`id`, `name`, `type`, `location`) for store-backed resources: storage accounts, Key Vaults, Event Hubs namespaces, Service Bus namespaces, Event Grid topics, Cosmos accounts, managed identities, App Configuration stores, Function Apps/sites, and generic provider resources such as ACR registries, virtual machines, AKS clusters, and Logic Apps. Authorization is `Microsoft.Resources/resources/read` at `/subscriptions/{subscriptionId}`; a subscription-scope Reader can list it.
+
 ## Authz
 
 - Bearer required. Token `aud` must be `https://management.azure.com` or `https://management.core.windows.net` (Graph `aud` is HTTP 403 `InvalidAuthenticationTokenAudience`). Root Bearer skips audience.
@@ -50,7 +52,7 @@ ARG `POST /providers/Microsoft.ResourceGraph/resources` evaluates `Microsoft.Res
 - `Microsoft.Resources/tenants/read`
 - `Microsoft.Management/managementGroups/read` (descendants authorize `/providers/Microsoft.Management/managementGroups/{id}`)
 - `Microsoft.ResourceGraph/resources/read`
-- Provider reads use `Microsoft.Resources/resources/read` or the provider action (Storage, Web, Authorization)
+- Provider reads and `GET /subscriptions/{subscriptionId}/resources` use `Microsoft.Resources/resources/read` at subscription scope (subscription Reader allowed); provider-specific LISTs also use the provider action (Storage, Web, Authorization)
 
 ## Detailed actions
 
@@ -61,6 +63,7 @@ ARG `POST /providers/Microsoft.ResourceGraph/resources` evaluates `Microsoft.Res
 - List resource groups in a subscription (RBAC-filtered per group)
 - ARG query over stored `arg_resources` rows (`Resources` and `SecurityResources`; Defender inject writes assessments into `SecurityResources`)
 - Subscription-scope inventory for VMs, Key Vault, Storage, Web sites, ACR, AKS, Logic Apps (role assignment list is [authorization.md](authorization.md))
+- `GET /subscriptions/{subscriptionId}/resources` lists resource groups together with store-backed resource records across services (ARM-shaped `id`, `name`, `type`, `location`)
 
 ## Standalone subscription
 

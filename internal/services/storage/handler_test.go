@@ -250,11 +250,16 @@ func TestListDeleteBlobAndQueuePeek(t *testing.T) {
 		body, _ := io.ReadAll(pres.Body)
 		t.Fatalf("peek %d: %s", pres.StatusCode, body)
 	}
-	var msg map[string]string
+	var msg struct {
+		MessageText string `json:"MessageText"`
+		Messages    []struct {
+			MessageText string `json:"MessageText"`
+		} `json:"Messages"`
+	}
 	if err := json.NewDecoder(pres.Body).Decode(&msg); err != nil {
 		t.Fatal(err)
 	}
-	if msg["MessageText"] != "peek-me" {
+	if msg.MessageText != "peek-me" || len(msg.Messages) != 1 || msg.Messages[0].MessageText != "peek-me" {
 		t.Fatalf("peek body %#v", msg)
 	}
 
@@ -265,9 +270,14 @@ func TestListDeleteBlobAndQueuePeek(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p2res.Body.Close()
-	var msg2 map[string]string
+	var msg2 struct {
+		MessageText string `json:"MessageText"`
+		Messages    []struct {
+			MessageText string `json:"MessageText"`
+		} `json:"Messages"`
+	}
 	_ = json.NewDecoder(p2res.Body).Decode(&msg2)
-	if msg2["MessageText"] != "peek-me" {
+	if msg2.MessageText != "peek-me" || len(msg2.Messages) != 1 || msg2.Messages[0].MessageText != "peek-me" {
 		t.Fatalf("second peek should leave message: %#v", msg2)
 	}
 }

@@ -1,6 +1,6 @@
 package store
 
-const schemaVersion = 6
+const schemaVersion = 7
 
 const schema = `
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -37,6 +37,16 @@ CREATE TABLE IF NOT EXISTS role_assignments (
   principal_type TEXT NOT NULL DEFAULT 'ServicePrincipal'
 );
 
+CREATE TABLE IF NOT EXISTS role_definitions (
+  name_key TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  role_name TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  role_type TEXT NOT NULL DEFAULT 'CustomRole',
+  permissions_json TEXT NOT NULL DEFAULT '[]',
+  assignable_scopes_json TEXT NOT NULL DEFAULT '[]'
+);
+
 CREATE TABLE IF NOT EXISTS standalone_subscriptions (
   seed_name TEXT PRIMARY KEY,
   subscription_id TEXT NOT NULL UNIQUE,
@@ -51,6 +61,8 @@ CREATE TABLE IF NOT EXISTS standalone_subscriptions (
 CREATE TABLE IF NOT EXISTS role_assignment_target_allowlist_writers (
   writer_principal_id TEXT NOT NULL,
   resource_type TEXT NOT NULL,
+  roles_restricted INTEGER NOT NULL DEFAULT 0,
+  allowed_role_definition_ids_json TEXT NOT NULL DEFAULT '[]',
   PRIMARY KEY (writer_principal_id, resource_type)
 );
 
@@ -319,6 +331,7 @@ CREATE TABLE IF NOT EXISTS eventhubs_namespaces (
   resource_group TEXT NOT NULL,
   name TEXT NOT NULL,
   location TEXT NOT NULL DEFAULT 'eastus',
+  properties_json TEXT NOT NULL DEFAULT '{}',
   PRIMARY KEY (subscription_id, resource_group, name)
 );
 

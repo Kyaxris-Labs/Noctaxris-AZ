@@ -383,6 +383,45 @@ func TestV2Oauth2TokenAcceptedOnV2(t *testing.T) {
 	}
 }
 
+func TestV2ManifestsAreScopedByRegistryHost(t *testing.T) {
+	st := openStore(t)
+	defer st.Close()
+	h := v2Handler(t, st)
+	mux := http.NewServeMux()
+	h.Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	body := []byte(`{"schemaVersion":2,"manifests":[]}`)
+	put, _ := http.NewRequest(http.MethodPut, srv.URL+"/v2/repo/app/manifests/latest", strings.NewReader(string(body)))
+	put.Host = "one.azurecr.io"
+	put.Header.Set("Authorization", "Bearer tok")
+	put.Header.Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+	pr := mustDo(t, put)
+	pr.Body.Close()
+	if pr.StatusCode != http.StatusCreated {
+		t.Fatalf("put host one status=%d", pr.StatusCode)
+	}
+
+	for host, want := range map[string]int{
+		"one.azurecr.io": http.StatusOK,
+		"two.azurecr.io": http.StatusNotFound,
+	} {
+		get, _ := http.NewRequest(http.MethodGet, srv.URL+"/v2/repo/app/manifests/latest", nil)
+		get.Host = host
+		get.Header.Set("Authorization", "Bearer tok")
+		gr := mustDo(t, get)
+		raw, _ := io.ReadAll(gr.Body)
+		gr.Body.Close()
+		if gr.StatusCode != want {
+			t.Fatalf("get %s status=%d body=%s want %d", host, gr.StatusCode, raw, want)
+		}
+		if want == http.StatusNotFound && !strings.Contains(string(raw), "MANIFEST_UNKNOWN") {
+			t.Fatalf("cross-registry miss body=%s", raw)
+		}
+	}
+}
+
 func seedV2Image(t *testing.T, base string) {
 	t.Helper()
 	arm, _ := http.NewRequest(http.MethodPut, base+"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ContainerRegistry/registries/demo", strings.NewReader(`{"location":"eastus"}`))

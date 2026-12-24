@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+## 1.7.0
+
+Minor after 1.6.0: custom RBAC role definitions, container-scoped blob data-plane RBAC, Event Hubs namespace properties, Cosmos partition-key reads, and related storage, Service Bus, ACR, and subscription inventory work. Docker Hub: `kyaxris/noctaxris-az` (`1.7.0`, `1.7`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
+
+- RBAC: custom role definition PUT/GET/list/DELETE, evaluator wildcard action matching, Role Based Access Control Administrator and Storage Account Key Operator Service Role built-ins, nested storage container role-assignment scopes, and role-assignment lists that include inherited assignments. The lab role-assignment allowlist now accepts optional allowed role definition ids and constrains restricted writers on all scopes.
+- Storage: container-scoped blob data-plane RBAC, queue peek `numofmessages` (up to 32), queue metadata count header, and per-operation queue SAS permissions (peek/metadata require `r`, consume requires `p`).
+- Event Hubs: namespace properties persistence (`disableLocalAuth`, retention, SKU), namespace-scoped data-plane RBAC, and non-destructive retained stream listings on the hub route.
+- Cosmos DB: container metadata reads with `partitionKey.paths`, partition-key request header support, and sqlRoleAssignments write authorization.
+- Service Bus: AMQP attach and HTTP message operations return `MessagingEntityNotFound` for missing queues.
+- ACR: Registry V2 manifests are scoped per registry host so identical repository names do not leak across registries.
+- Subscriptions: resource inventory includes store-backed resources.
+
 ## 1.6.0
 
 Minor after 1.5.2: ARM access-token exchange for Key Vault and Storage, Event Grid subscription filters, an optional IMDS trusted peer list, a standalone refresh token, opt-in assignment and Event Grid delivery controls, and Go 1.27.5 for stdlib govulncheck clear. Docker Hub: `kyaxris/noctaxris-az` (`1.6.0`, `1.6`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).

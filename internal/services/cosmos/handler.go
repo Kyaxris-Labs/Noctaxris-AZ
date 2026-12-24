@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/azerrors"
@@ -33,8 +34,10 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PUT "+base+"/{name}", h.putAccount)
 	mux.HandleFunc("GET "+base+"/{name}", h.getAccount)
 	mux.HandleFunc("POST "+base+"/{name}/listKeys", h.listKeys)
+	mux.HandleFunc("PUT "+base+"/{name}/sqlRoleAssignments/{roleAssignmentId}", h.putSQLRoleAssignment)
 	mux.HandleFunc("PUT /cosmos/{account}/dbs/{db}", h.putDB)
 	mux.HandleFunc("PUT /cosmos/{account}/dbs/{db}/colls/{coll}", h.putColl)
+	mux.HandleFunc("GET /cosmos/{account}/dbs/{db}/colls/{coll}", h.getColl)
 	mux.HandleFunc("PUT /cosmos/{account}/dbs/{db}/colls/{coll}/docs/{id}", h.putDoc)
 	mux.HandleFunc("GET /cosmos/{account}/dbs/{db}/colls/{coll}/docs/{id}", h.getDoc)
 	mux.HandleFunc("GET /cosmos/{account}/dbs/{db}/colls/{coll}/docs", h.queryDocs)
@@ -112,6 +115,27 @@ func (h *Handler) listKeys(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) putSQLRoleAssignment(w http.ResponseWriter, r *http.Request) {
+	sub, rg, name := r.PathValue("sub"), r.PathValue("rg"), r.PathValue("name")
+	scope := "/subscriptions/" + sub + "/resourceGroups/" + rg +
+		"/providers/Microsoft.DocumentDB/databaseAccounts/" + name
+	if _, ok := azauth.RequireARMBearer(w, r, h.Auth, h.Authz,
+		"Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments/write", scope); !ok {
+		return
+	}
+	var req struct {
+		Properties map[string]any `json:"properties"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	id := scope + "/sqlRoleAssignments/" + r.PathValue("roleAssignmentId")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":         id,
+		"name":       r.PathValue("roleAssignmentId"),
+		"type":       "Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments",
+		"properties": req.Properties,
+	})
+}
+
 func (h *Handler) putDB(w http.ResponseWriter, r *http.Request) {
 	if !h.authData(w, r, actionItemsWrite) {
 		return
@@ -127,15 +151,136 @@ func (h *Handler) putColl(w http.ResponseWriter, r *http.Request) {
 	if !h.authData(w, r, actionItemsWrite) {
 		return
 	}
-	var body struct {
-		PartitionKey string `json:"partitionKey"`
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		azerrors.BadRequest(w, err.Error())
+		return
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
-	if err := h.Store.CreateCosmosContainer(r.PathValue("account"), r.PathValue("db"), r.PathValue("coll"), body.PartitionKey); err != nil {
+	pk := parseContainerPartitionKey(raw)
+	if err := h.Store.CreateCosmosContainer(r.PathValue("account"), r.PathValue("db"), r.PathValue("coll"), pk); err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": r.PathValue("coll")})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": r.PathValue("coll"),
+		"partitionKey": map[string]any{
+			"paths":   []string{pk},
+			"kind":    "Hash",
+			"version": 2,
+		},
+	})
+}
+
+func (h *Handler) getColl(w http.ResponseWriter, r *http.Request) {
+	if !h.authData(w, r, actionItemsRead) {
+		return
+	}
+	pk, ok, err := h.Store.GetCosmosContainer(r.PathValue("account"), r.PathValue("db"), r.PathValue("coll"))
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	if !ok {
+		azerrors.NotFound(w, "container not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": r.PathValue("coll"),
+		"partitionKey": map[string]any{
+			"paths":   []string{normalizeCosmosPartitionKey(pk)},
+			"kind":    "Hash",
+			"version": 2,
+		},
+	})
+}
+
+func parseContainerPartitionKey(raw []byte) string {
+	if len(raw) == 0 {
+		return "/id"
+	}
+	var body struct {
+		PartitionKey json.RawMessage `json:"partitionKey"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return "/id"
+	}
+	pkRaw := strings.TrimSpace(string(body.PartitionKey))
+	if pkRaw == "" || pkRaw == "null" {
+		return "/id"
+	}
+	var pkString string
+	if err := json.Unmarshal(body.PartitionKey, &pkString); err == nil {
+		return normalizeCosmosPartitionKey(pkString)
+	}
+	var pkObject struct {
+		Paths []string `json:"paths"`
+	}
+	if err := json.Unmarshal(body.PartitionKey, &pkObject); err == nil {
+		for _, p := range pkObject.Paths {
+			if strings.TrimSpace(p) != "" {
+				return normalizeCosmosPartitionKey(p)
+			}
+		}
+	}
+	return "/id"
+}
+
+func normalizeCosmosPartitionKey(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "/id"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return p
+}
+
+func requestPartitionKey(r *http.Request, id string) string {
+	if pk := strings.TrimSpace(r.URL.Query().Get("pk")); pk != "" {
+		return pk
+	}
+	if raw := strings.TrimSpace(r.Header.Get("x-ms-documentdb-partitionkey")); raw != "" {
+		if pk, ok := parsePartitionKeyHeader(raw); ok {
+			return pk
+		}
+	}
+	return id
+}
+
+func parsePartitionKeyHeader(raw string) (string, bool) {
+	var parsed any
+	if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+		switch v := parsed.(type) {
+		case []any:
+			if len(v) == 0 {
+				return "", false
+			}
+			return partitionKeyValueString(v[0])
+		case string:
+			return v, v != ""
+		default:
+			return partitionKeyValueString(v)
+		}
+	}
+	raw = strings.Trim(strings.TrimSpace(raw), `"`)
+	if raw != "" {
+		return raw, true
+	}
+	return "", false
+}
+
+func partitionKeyValueString(v any) (string, bool) {
+	switch t := v.(type) {
+	case string:
+		return t, t != ""
+	case float64:
+		return strconv.FormatFloat(t, 'f', -1, 64), true
+	case bool:
+		return strconv.FormatBool(t), true
+	default:
+		return "", false
+	}
 }
 
 func (h *Handler) putDoc(w http.ResponseWriter, r *http.Request) {
@@ -150,10 +295,7 @@ func (h *Handler) putDoc(w http.ResponseWriter, r *http.Request) {
 	var doc map[string]any
 	_ = json.Unmarshal(raw, &doc)
 	id := r.PathValue("id")
-	pk := r.URL.Query().Get("pk")
-	if pk == "" {
-		pk = id
-	}
+	pk := requestPartitionKey(r, id)
 	if err := h.Store.UpsertCosmosItem(r.PathValue("account"), r.PathValue("db"), r.PathValue("coll"), id, pk, string(raw)); err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
@@ -166,10 +308,7 @@ func (h *Handler) getDoc(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	pk := r.URL.Query().Get("pk")
-	if pk == "" {
-		pk = id
-	}
+	pk := requestPartitionKey(r, id)
 	body, ok, err := h.Store.GetCosmosItem(r.PathValue("account"), r.PathValue("db"), r.PathValue("coll"), id, pk)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())

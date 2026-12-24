@@ -38,14 +38,14 @@ Noctaxris-AZ fails closed. Defaults favor a loopback lab on a single laptop.
 |---------|------------|
 | ARM / RBAC / Key Vault / Monitor / App Configuration / Functions | `Authorization: Bearer <token>` |
 | Storage blob / queue / table | Shared Key HMAC (`SharedKey <account>:<sig>`), SAS query HMAC (`sig` / `se` / `sp` against the account key), Entra Bearer with storage `aud` plus Storage data roles, or root Bearer |
-| Event Hubs HTTP messages | Root, or Event Hubs Data Sender (`send/action`) / Data Receiver (`receive/action`) / Data Owner. Captured-events list/get: root or Data Receiver / Data Owner |
+| Event Hubs HTTP messages | Root, or Event Hubs Data Sender (`send/action`) / Data Receiver (`receive/action`) / Data Owner. Retained stream listing (`messages` and `capturedEvents` alias): root or Data Receiver / Data Owner |
 | Service Bus AMQP lite | Signed `SharedAccessSignature` on attach (HMAC over `sr`/`se`). Bare `SharedAccessKey` property equality is rejected. Connection strings may mint a short-lived SAS for attach |
 | Service Bus HTTP messages | Service Bus `aud` plus Data Owner / Sender / Receiver (or root). Owner/Contributor alone do not grant send/receive |
 | Key Vault data plane | Bearer with vault `aud` plus Key Vault data RBAC |
 | Cosmos DB data plane | `x-ms-cosmos-account-key`, or Bearer with Cosmos/ARM `aud` plus Cosmos data roles |
 
 - Root token comes from `NOCTAXRIS_AZ_ROOT_ACCESS_TOKEN` and maps to `NOCTAXRIS_AZ_ROOT_CLIENT_ID`. `IsRoot` is that exact bearer match.
-- `POST /_noctaxris-az/lab/subscriptions:seedStandalone` is off unless `NOCTAXRIS_AZ_LAB_STANDALONE=1`. Off is HTTP 404 before authentication, and the path is not on the public list. On, the handler runs after the normal bearer check and allows only the root token. It inserts one directory user in the configured tenant (not a second tenant), sets a password hash, and assigns Owner (`8e3af657-a8ff-443c-a75c-2fe8c4bcb635`) at `/subscriptions/{newId}` with principal type User. It does not assign a directory role and does not assign the root client. The minted token uses audience `https://management.azure.com`, `tid` of the configured tenant, and `oid` of that user, so `IsRoot` is false. The response also includes `refreshToken`, bound to that same audience. A repeat call with the same seed name returns the stored access token, refresh token, and subscription id. The same flag registers `POST /_noctaxris-az/lab/roleAssignmentAllowlist` and `POST /_noctaxris-az/lab/eventgrid/heldEvents`. Both are 404 before authentication when the flag is off, are not public, and accept only the root token. The allowlist limits Key Vault role-assignment targets for one writer. Held events are delivered only when a subscription filter matches. Owner on that subscription does not grant blob data actions or Key Vault `getSecret`. Directory lists require a directory role or the process root token ([services/entra.md](services/entra.md)).
+- `POST /_noctaxris-az/lab/subscriptions:seedStandalone` is off unless `NOCTAXRIS_AZ_LAB_STANDALONE=1`. Off is HTTP 404 before authentication, and the path is not on the public list. On, the handler runs after the normal bearer check and allows only the root token. It inserts one directory user in the configured tenant (not a second tenant), sets a password hash, and assigns Owner (`8e3af657-a8ff-443c-a75c-2fe8c4bcb635`) at `/subscriptions/{newId}` with principal type User. It does not assign a directory role and does not assign the root client. The minted token uses audience `https://management.azure.com`, `tid` of the configured tenant, and `oid` of that user, so `IsRoot` is false. The response also includes `refreshToken`, bound to that same audience. A repeat call with the same seed name returns the stored access token, refresh token, and subscription id. The same flag registers `POST /_noctaxris-az/lab/roleAssignmentAllowlist` and `POST /_noctaxris-az/lab/eventgrid/heldEvents`. Both are 404 before authentication when the flag is off, are not public, and accept only the root token. The allowlist is a lab condition stand-in keyed by writer and `Microsoft.KeyVault/vaults`: when active, that writer's role-assignment writes at any scope must target a principal in `allowedPrincipalIds`, and when `allowedRoleDefinitionIds` is supplied (including empty) the role definition id's last path segment must match one allowed id case-insensitively. Constrained writers cannot delete assignments outside those principal/role rules (HTTP 403 `AuthorizationFailed`; missing assignments are 404). Omitting `allowedRoleDefinitionIds` leaves roles unrestricted; `{"clear":true}` resets both lists. Root bypasses the allowlist and other callers are not limited. Held events are delivered only when a subscription filter matches. Owner on that subscription does not grant blob data actions or Key Vault `getSecret`. Directory lists require a directory role or the process root token ([services/entra.md](services/entra.md)).
 - Other access/refresh tokens are SHA-256 hashed and looked up in `access_tokens` / refresh tables. A refresh token stays on the audience it was issued for.
 - `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` with `requested_token_use=on_behalf_of` exchanges a live access token for `https://vault.azure.net` or `https://storage.azure.com` only when every `aud` value is `https://management.azure.com` or `https://management.core.windows.net`. A mixed audience does not pass. `client_secret` and `client_assertion` are not required. This grant does not perform Entra confidential-client on-behalf-of. See [services/entra.md](services/entra.md).
 - Directory user passwords and Graph `addPassword` client secrets are stored as bcrypt. Legacy unsalted SHA-256 hex still verifies for older seeds.
@@ -82,27 +82,45 @@ non-loopback listen.
 
 ## Authorization
 
-- Azure RBAC role assignments are stored per scope in SQLite.
+- Azure RBAC role assignments and custom role definitions are stored in SQLite.
 - Deny by default.
 - Group principal assignments expand `entra_group_members` (nested groups, depth 8).
 - The authenticated root principal bypasses RBAC evaluation. This matches lab
   operator convenience in the AWS/GCP sibling products and is intentional.
   Documented here so operators do not treat root as a normal app registration.
-- Built-in GUIDs include Owner, Contributor, Reader, Log Analytics Reader,
-  Monitoring Reader, Log Analytics Data Reader, AcrPull, Storage Blob / Queue /
-  Table Data Owner/Contributor/Reader (Azure published GUIDs), Event Hubs Data
+- Built-in GUIDs include Owner, Contributor, Reader, Role Based Access Control
+  Administrator, Storage Account Key Operator Service Role, Log Analytics
+  Reader, Monitoring Reader, Log Analytics Data Reader, AcrPull, Container
+  Registry Repository Reader / Catalog Lister, Storage Blob / Queue / Table
+  Data Owner/Contributor/Reader (Azure published GUIDs), Event Hubs Data
   Sender / Receiver / Owner, Key Vault Secrets User / Officer / Administrator,
   Service Bus Data Owner / Sender / Receiver, App Configuration Data Owner /
   Reader, Cognitive OpenAI User, Cosmos Data Reader / Contributor, and AKS
   Cluster Admin / User credential roles.
-  Contributor cannot mutate role assignments. Reader is ARM read-only plus
-  Resource Graph. Workspace KQL is Log Analytics Reader or Data Reader.
-  Event Hubs HTTP send/receive and captured-events require the matching
-  Event Hubs data roles (`send/action` / `receive/action`). AcrPull grants
-  Registry V2 pull on `/v2/` and denies push.
+  Contributor cannot mutate role assignments. Role Based Access Control
+  Administrator grants role assignment write/delete plus control-plane read
+  actions only (no data-plane actions or secrets). Storage Account Key Operator
+  Service Role grants only storage account `listKeys` and `regenerateKey`.
+  Reader is ARM read-only plus Resource Graph. Workspace KQL is Log Analytics
+  Reader or Data Reader. Event Hubs HTTP send/receive and the retained stream
+  listing (`messages` and `capturedEvents` alias) require the matching Event
+  Hubs data roles (`send/action` / `receive/action`).
+  AcrPull and Container Registry Repository Reader grant Registry V2 pull on
+  `/v2/` and deny push; Container Registry Repository Catalog Lister grants no
+  action while no catalog route exists.
   Dedicated data-plane roles (Storage blob/queue/table, Key Vault, App Config,
   Cosmos, Service Bus HTTP, Event Hubs, Cognitive, Event Grid send) are
   isolated from Owner/Contributor.
+- Custom role definitions are created and deleted through
+  `Microsoft.Authorization/roleDefinitions` at subscription/provider scopes.
+  The evaluator resolves role assignment ids by last path segment
+  case-insensitively (full roleDefinitions paths or bare names/GUIDs) and
+  matches custom `actions`/`notActions` and `dataActions`/`notDataActions`
+  using case-insensitive `*` wildcards. NotAction/NotDataAction exclusions
+  override allow patterns.
+- Listing role assignments at a scope includes assignments at that scope and
+  its descendants plus assignments inherited from ancestor scopes,
+  deduplicated and ordered by id.
 
 ## Secrets at rest
 

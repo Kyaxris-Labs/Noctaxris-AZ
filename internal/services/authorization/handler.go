@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/azerrors"
@@ -37,6 +38,7 @@ func (s *Service) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("GET /subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/{resourceProvider}/{resourceType}/{resourceName}/providers/Microsoft.Authorization/roleAssignments/{roleAssignmentName}", s.getAtResource)
 	mux.HandleFunc("DELETE /subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/{resourceProvider}/{resourceType}/{resourceName}/providers/Microsoft.Authorization/roleAssignments/{roleAssignmentName}", s.deleteAtResource)
 	mux.HandleFunc("GET /subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/{resourceProvider}/{resourceType}/{resourceName}/providers/Microsoft.Authorization/roleAssignments", s.listAtResource)
+	s.mountBlobContainerRoleAssignments(mux)
 }
 
 func (s *Service) principal(ctx context.Context) (authn.Principal, bool) {
@@ -185,6 +187,11 @@ func (s *Service) listRoleAssignments(w http.ResponseWriter, r *http.Request, sc
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return
 	}
+	list, err = s.includeInheritedRoleAssignments(scope, list)
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return
+	}
 	value := make([]map[string]any, 0, len(list))
 	for _, a := range list {
 		name := a.ID
@@ -230,14 +237,14 @@ func (s *Service) putRoleAssignment(w http.ResponseWriter, r *http.Request, scop
 	if principalType == "" {
 		principalType = "ServicePrincipal"
 	}
-	if !p.IsRoot && keyVaultAssignmentScope(scope) {
-		allowed, restricted, err := s.Store.RoleAssignmentAllowlist(p.ID, store.RoleAssignmentAllowlistKeyVault)
+	if !p.IsRoot {
+		allowed, allowedRoles, restricted, err := s.Store.RoleAssignmentAllowlistWithRoles(p.ID, store.RoleAssignmentAllowlistKeyVault)
 		if err != nil {
 			azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 			return
 		}
-		if restricted && !principalAllowed(allowed, principalID) {
-			azerrors.WriteARM(w, http.StatusForbidden, "AuthorizationFailed", "role assignment target is not permitted")
+		if restricted && !roleAssignmentAllowed(allowed, allowedRoles, principalID, roleDef) {
+			azerrors.WriteARM(w, http.StatusForbidden, "AuthorizationFailed", "role assignment target or role definition is not permitted")
 			return
 		}
 	}
@@ -283,6 +290,28 @@ func (s *Service) deleteRoleAssignment(w http.ResponseWriter, r *http.Request, s
 	if !ok {
 		return
 	}
+	if !p.IsRoot {
+		allowed, allowedRoles, restricted, err := s.Store.RoleAssignmentAllowlistWithRoles(p.ID, store.RoleAssignmentAllowlistKeyVault)
+		if err != nil {
+			azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
+			return
+		}
+		if restricted {
+			existing, found, err := s.Store.GetRoleAssignment(id)
+			if err != nil {
+				azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+				return
+			}
+			if !found {
+				azerrors.NotFound(w, "Role assignment not found")
+				return
+			}
+			if !roleAssignmentAllowed(allowed, allowedRoles, existing.PrincipalID, existing.RoleDefinitionID) {
+				azerrors.WriteARM(w, http.StatusForbidden, "AuthorizationFailed", "role assignment target or role definition is not permitted")
+				return
+			}
+		}
+	}
 	a, found, err := s.Store.DeleteRoleAssignment(id)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
@@ -320,15 +349,79 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func keyVaultAssignmentScope(scope string) bool {
-	return strings.Contains(strings.ToLower(scope), "/providers/microsoft.keyvault/vaults/")
-}
-
 func principalAllowed(allowed []string, principalID string) bool {
+	principalID = strings.TrimSpace(principalID)
 	for _, id := range allowed {
-		if id == principalID {
+		if strings.TrimSpace(id) == principalID {
 			return true
 		}
 	}
 	return false
+}
+
+func roleDefinitionAllowed(allowed []string, roleDefinitionID string) bool {
+	want := authz.RoleDefinitionIDName(roleDefinitionID)
+	if want == "" {
+		return false
+	}
+	for _, id := range allowed {
+		if authz.RoleDefinitionIDName(id) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func roleAssignmentAllowed(allowedPrincipals, allowedRoles []string, principalID, roleDefinitionID string) bool {
+	if !principalAllowed(allowedPrincipals, principalID) {
+		return false
+	}
+	if allowedRoles != nil && !roleDefinitionAllowed(allowedRoles, roleDefinitionID) {
+		return false
+	}
+	return true
+}
+
+// includeInheritedRoleAssignments merges assignments applying at the scope
+// (ancestor scopes) with assignments at the scope or below (prefix query).
+// Results are deduplicated by id and sorted deterministically.
+func (s *Service) includeInheritedRoleAssignments(scope string, list []authz.Assignment) ([]authz.Assignment, error) {
+	seen := make(map[string]struct{}, len(list))
+	combined := make([]authz.Assignment, 0, len(list))
+	add := func(a authz.Assignment) {
+		if _, ok := seen[a.ID]; ok {
+			return
+		}
+		seen[a.ID] = struct{}{}
+		combined = append(combined, a)
+	}
+	for _, a := range list {
+		add(a)
+	}
+	for _, ancestor := range ancestorScopes(scope) {
+		rows, err := s.Store.ListRoleAssignmentsForScope(ancestor)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range rows {
+			add(a)
+		}
+	}
+	sort.Slice(combined, func(i, j int) bool { return combined[i].ID < combined[j].ID })
+	return combined, nil
+}
+
+func ancestorScopes(scope string) []string {
+	parts := strings.Split(strings.Trim(scope, "/"), "/")
+	if len(parts) < 2 {
+		return nil
+	}
+	out := make([]string, 0, len(parts)-1)
+	for i := len(parts) - 1; i >= 1; i-- {
+		parent := "/" + strings.Join(parts[:i], "/")
+		if parent != scope {
+			out = append(out, parent)
+		}
+	}
+	return out
 }

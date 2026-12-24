@@ -326,9 +326,22 @@ func (s *Service) listResources(w http.ResponseWriter, r *http.Request) {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return
 	}
-	value := make([]map[string]any, 0, len(rgs))
+	resources, err := s.Store.ListSubscriptionResources(subID)
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return
+	}
+	value := make([]map[string]any, 0, len(rgs)+len(resources))
 	for _, rg := range rgs {
 		value = append(value, resourceGroupJSON(subID, rg.Name, rg.Location))
+	}
+	for _, res := range resources {
+		value = append(value, map[string]any{
+			"id":       res.ID,
+			"name":     res.Name,
+			"type":     res.Type,
+			"location": res.Location,
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"value": value})
 }

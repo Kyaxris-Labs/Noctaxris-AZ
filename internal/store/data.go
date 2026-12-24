@@ -305,21 +305,53 @@ VALUES (?, ?, ?, ?, '')`, account, queue, body, time.Now().UTC().Format(time.RFC
 	return err
 }
 
-// Peek returns the oldest visible queue message without removing it.
-func (s *Store) Peek(account, queue string) (body string, ok bool, err error) {
+// PeekN returns up to limit oldest visible queue messages without removing or hiding them.
+func (s *Store) PeekN(account, queue string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	err = s.db.QueryRow(`
+	rows, err := s.db.Query(`
 SELECT body FROM storage_queue_messages
 WHERE account = ? AND queue = ?
   AND (visible_after = '' OR visible_after <= ?)
-ORDER BY id ASC LIMIT 1`, account, queue, now).Scan(&body)
-	if err == sql.ErrNoRows {
-		return "", false, nil
+ORDER BY id ASC LIMIT ?`, account, queue, now, limit)
+	if err != nil {
+		return nil, err
 	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		out = append(out, body)
+	}
+	return out, rows.Err()
+}
+
+// Peek returns the oldest visible queue message without removing it.
+func (s *Store) Peek(account, queue string) (body string, ok bool, err error) {
+	msgs, err := s.PeekN(account, queue, 1)
 	if err != nil {
 		return "", false, err
 	}
-	return body, true, nil
+	if len(msgs) == 0 {
+		return "", false, nil
+	}
+	return msgs[0], true, nil
+}
+
+// CountVisibleQueueMessages returns how many queue messages are currently visible.
+func (s *Store) CountVisibleQueueMessages(account, queue string) (int, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	var n int
+	err := s.db.QueryRow(`
+SELECT COUNT(1) FROM storage_queue_messages
+WHERE account = ? AND queue = ?
+  AND (visible_after = '' OR visible_after <= ?)`, account, queue, now).Scan(&n)
+	return n, err
 }
 
 // Dequeue returns the oldest visible queue message.

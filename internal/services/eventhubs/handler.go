@@ -40,21 +40,32 @@ func (h *Handler) putNS(w http.ResponseWriter, r *http.Request) {
 	sub, rg, name := r.PathValue("sub"), r.PathValue("rg"), r.PathValue("name")
 	location := "eastus"
 	var body struct {
-		Location string `json:"location"`
+		Location   string         `json:"location"`
+		SKU        map[string]any `json:"sku"`
+		Properties map[string]any `json:"properties"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
 	if body.Location != "" {
 		location = body.Location
 	}
-	if err := h.Store.UpsertEventHubsNamespace(sub, rg, name, location); err != nil {
+	props := body.Properties
+	if props == nil {
+		props = map[string]any{}
+	}
+	if _, exists := props["sku"]; !exists && len(body.SKU) > 0 {
+		props["sku"] = body.SKU
+	}
+	propsJSON, err := json.Marshal(props)
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusBadRequest, "InvalidRequestContent", err.Error())
+		return
+	}
+	if err := h.Store.UpsertEventHubsNamespaceWithProperties(sub, rg, name, location, string(propsJSON)); err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":   "/subscriptions/" + sub + "/resourceGroups/" + rg + "/providers/Microsoft.EventHub/namespaces/" + name,
-		"name": name, "type": "Microsoft.EventHub/namespaces", "location": location,
-		"properties": map[string]any{"provisioningState": "Succeeded"},
-	})
+	props["provisioningState"] = "Succeeded"
+	writeNamespace(w, sub, rg, name, location, props)
 }
 
 func (h *Handler) getNS(w http.ResponseWriter, r *http.Request) {
@@ -62,7 +73,7 @@ func (h *Handler) getNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sub, rg, name := r.PathValue("sub"), r.PathValue("rg"), r.PathValue("name")
-	location, ok, err := h.Store.GetEventHubsNamespace(sub, rg, name)
+	location, propsJSON, ok, err := h.Store.GetEventHubsNamespaceWithProperties(sub, rg, name)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
@@ -71,10 +82,19 @@ func (h *Handler) getNS(w http.ResponseWriter, r *http.Request) {
 		azerrors.NotFound(w, "namespace not found")
 		return
 	}
+	props := map[string]any{}
+	if err := json.Unmarshal([]byte(propsJSON), &props); err != nil || props == nil {
+		props = map[string]any{}
+	}
+	props["provisioningState"] = "Succeeded"
+	writeNamespace(w, sub, rg, name, location, props)
+}
+
+func writeNamespace(w http.ResponseWriter, sub, rg, name, location string, props map[string]any) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":   "/subscriptions/" + sub + "/resourceGroups/" + rg + "/providers/Microsoft.EventHub/namespaces/" + name,
 		"name": name, "type": "Microsoft.EventHub/namespaces", "location": location,
-		"properties": map[string]any{"provisioningState": "Succeeded"},
+		"properties": props,
 	})
 }
 
@@ -144,18 +164,25 @@ func (h *Handler) getMsg(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	body, found, err := h.Store.DequeueEventHub(key, r.PathValue("hub"), r.URL.Query().Get("partition"))
+	h.writeStreamList(w, r, []string{key})
+}
+
+func (h *Handler) writeStreamList(w http.ResponseWriter, r *http.Request, keys []string) {
+	list, err := h.Store.ListEventHubMessagesForNamespaces(keys, r.PathValue("hub"), r.URL.Query().Get("partition"))
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
-	if !found {
-		w.WriteHeader(http.StatusNoContent)
-		return
+	value := make([]any, 0, len(list))
+	for _, msg := range list {
+		value = append(value, map[string]any{
+			"id":           msg.ID,
+			"partitionId":  msg.PartitionID,
+			"enqueuedTime": msg.InsertedAt,
+			"body":         string(msg.Body),
+		})
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	writeJSON(w, http.StatusOK, map[string]any{"value": value})
 }
 
 func (h *Handler) capturedEvents(w http.ResponseWriter, r *http.Request) {
@@ -163,16 +190,7 @@ func (h *Handler) capturedEvents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	list, err := h.Store.ListEventHubCapturedForNamespaces(keys, r.PathValue("hub"))
-	if err != nil {
-		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
-		return
-	}
-	value := make([]any, 0, len(list))
-	for _, ev := range list {
-		value = append(value, capturedEventJSON(ev))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"value": value})
+	h.writeStreamList(w, r, keys)
 }
 
 func (h *Handler) getCapturedEvent(w http.ResponseWriter, r *http.Request) {
@@ -244,7 +262,7 @@ func (h *Handler) requireCaptureRead(w http.ResponseWriter, r *http.Request) ([]
 	}
 	keys := make([]string, 0, len(rows))
 	for _, row := range rows {
-		rowScope := "/subscriptions/" + row.SubscriptionID + "/resourceGroups/" + row.ResourceGroup
+		rowScope := store.EventHubNamespaceKey(row.SubscriptionID, row.ResourceGroup, row.Name)
 		allowed, err := h.Authz.Evaluate(p.ID, p.IsRoot, "Microsoft.EventHub/namespaces/eventhubs/receive/action", rowScope)
 		if err != nil {
 			azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
@@ -301,7 +319,7 @@ func (h *Handler) requireMessageDataPlane(w http.ResponseWriter, r *http.Request
 	}
 	keys := make([]string, 0, len(rows))
 	for _, row := range rows {
-		rowScope := "/subscriptions/" + row.SubscriptionID + "/resourceGroups/" + row.ResourceGroup
+		rowScope := store.EventHubNamespaceKey(row.SubscriptionID, row.ResourceGroup, row.Name)
 		allowed, err := h.Authz.Evaluate(p.ID, p.IsRoot, action, rowScope)
 		if err != nil {
 			azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())

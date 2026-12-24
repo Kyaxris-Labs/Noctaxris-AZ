@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -21,14 +22,27 @@ type EventHubsNamespaceRow struct {
 
 // UpsertEventHubsNamespace creates an Event Hubs namespace.
 func (s *Store) UpsertEventHubsNamespace(sub, rg, name, location string) error {
+	return s.UpsertEventHubsNamespaceWithProperties(sub, rg, name, location, "{}")
+}
+
+// UpsertEventHubsNamespaceWithProperties creates or updates an Event Hubs
+// namespace and stores its ARM properties JSON (for example disableLocalAuth,
+// retentionInDays, and sku).
+func (s *Store) UpsertEventHubsNamespaceWithProperties(sub, rg, name, location, propertiesJSON string) error {
 	if location == "" {
 		location = "eastus"
 	}
+	propertiesJSON = strings.TrimSpace(propertiesJSON)
+	if propertiesJSON == "" || !json.Valid([]byte(propertiesJSON)) {
+		propertiesJSON = "{}"
+	}
 	_, err := s.db.Exec(`
-INSERT INTO eventhubs_namespaces (subscription_id, resource_group, name, location)
-VALUES (?, ?, ?, ?)
-ON CONFLICT(subscription_id, resource_group, name) DO UPDATE SET location=excluded.location`,
-		sub, rg, name, location)
+INSERT INTO eventhubs_namespaces (subscription_id, resource_group, name, location, properties_json)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(subscription_id, resource_group, name) DO UPDATE SET
+  location=excluded.location,
+  properties_json=excluded.properties_json`,
+		sub, rg, name, location, propertiesJSON)
 	return err
 }
 
@@ -67,16 +81,26 @@ func (s *Store) GetEventHubsNamespaceByName(name string) (sub, rg, location stri
 
 // GetEventHubsNamespace loads a namespace location.
 func (s *Store) GetEventHubsNamespace(sub, rg, name string) (location string, ok bool, err error) {
+	location, _, ok, err = s.GetEventHubsNamespaceWithProperties(sub, rg, name)
+	return location, ok, err
+}
+
+// GetEventHubsNamespaceWithProperties loads a namespace location and stored
+// ARM properties JSON.
+func (s *Store) GetEventHubsNamespaceWithProperties(sub, rg, name string) (location, propertiesJSON string, ok bool, err error) {
 	err = s.db.QueryRow(`
-SELECT location FROM eventhubs_namespaces
-WHERE subscription_id = ? AND resource_group = ? AND name = ?`, sub, rg, name).Scan(&location)
+SELECT location, properties_json FROM eventhubs_namespaces
+WHERE subscription_id = ? AND resource_group = ? AND name = ?`, sub, rg, name).Scan(&location, &propertiesJSON)
 	if err == sql.ErrNoRows {
-		return "", false, nil
+		return "", "", false, nil
 	}
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
-	return location, true, nil
+	if strings.TrimSpace(propertiesJSON) == "" || !json.Valid([]byte(propertiesJSON)) {
+		propertiesJSON = "{}"
+	}
+	return location, propertiesJSON, true, nil
 }
 
 // CreateEventHub creates a hub under a namespace key (prefer EventHubNamespaceKey).
@@ -121,6 +145,61 @@ VALUES (?, ?, ?, ?, ?)`, namespace, hub, partition, body, now); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// EventHubMessage is a retained Event Hubs stream message.
+type EventHubMessage struct {
+	ID          int64
+	PartitionID string
+	Body        []byte
+	InsertedAt  string
+}
+
+// ListEventHubMessages lists retained messages for a hub without dequeuing.
+// An empty partition returns messages for every partition.
+func (s *Store) ListEventHubMessages(namespace, hub, partition string) ([]EventHubMessage, error) {
+	return s.ListEventHubMessagesForNamespaces([]string{namespace}, hub, partition)
+}
+
+// ListEventHubMessagesForNamespaces lists retained messages for any authorized
+// namespace key without removing them.
+func (s *Store) ListEventHubMessagesForNamespaces(namespaces []string, hub, partition string) ([]EventHubMessage, error) {
+	namespaces = trimNonEmpty(namespaces)
+	if len(namespaces) == 0 {
+		return []EventHubMessage{}, nil
+	}
+	args := make([]any, 0, len(namespaces)+2)
+	placeholders := make([]string, 0, len(namespaces))
+	for _, ns := range namespaces {
+		placeholders = append(placeholders, "?")
+		args = append(args, ns)
+	}
+	args = append(args, hub)
+	q := `
+SELECT id, partition_id, body, inserted_at FROM eventhubs_messages
+WHERE namespace IN (` + strings.Join(placeholders, ",") + `) AND hub = ?`
+	if partition != "" {
+		q += ` AND partition_id = ?`
+		args = append(args, partition)
+	}
+	q += ` ORDER BY id ASC`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EventHubMessage
+	for rows.Next() {
+		var msg EventHubMessage
+		if err := rows.Scan(&msg.ID, &msg.PartitionID, &msg.Body, &msg.InsertedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, msg)
+	}
+	if out == nil {
+		out = []EventHubMessage{}
+	}
+	return out, rows.Err()
 }
 
 // EventHubCapturedEvent is a captured Event Hubs payload.

@@ -216,12 +216,13 @@ func (h *Handler) putManifest(w http.ResponseWriter, r *http.Request, name, refe
 	if media == "" {
 		media = defaultManifestType
 	}
-	if err := h.Store.PutACRManifest(name, reference, digest, body, media); err != nil {
+	storeName := registryManifestKey(r, name)
+	if err := h.Store.PutACRManifest(storeName, reference, digest, body, media); err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
 	if reference != digest {
-		if err := h.Store.PutACRManifest(name, digest, digest, body, media); err != nil {
+		if err := h.Store.PutACRManifest(storeName, digest, digest, body, media); err != nil {
 			azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 			return
 		}
@@ -235,7 +236,7 @@ func (h *Handler) getManifest(w http.ResponseWriter, r *http.Request, name, refe
 	if !h.requireV2(w, r, name, false) {
 		return
 	}
-	content, digest, media, ok, err := h.Store.GetACRManifest(name, reference)
+	content, digest, media, ok, err := h.Store.GetACRManifest(registryManifestKey(r, name), reference)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
@@ -422,6 +423,17 @@ func (h *Handler) authenticateRegistry(r *http.Request) (authn.Principal, error)
 		return authn.Principal{}, authn.ErrUnauthenticated
 	}
 	return h.Auth.AuthenticateToken(pass)
+}
+
+// registryManifestKey scopes stored manifests to the registry selected by the
+// request Host (or repository prefix when no registry Host is present). Two
+// registries may carry repositories with identical names without colliding.
+func registryManifestKey(r *http.Request, name string) string {
+	registry := registryNameFromRequest(r)
+	if registry == "" {
+		return name
+	}
+	return registry + "\x00" + name
 }
 
 func registryNameFromRequest(r *http.Request) string {

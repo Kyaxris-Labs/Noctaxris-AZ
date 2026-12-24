@@ -194,6 +194,9 @@ func (h *Handler) postMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	ns := r.PathValue("ns")
 	q := r.PathValue("q")
+	if !h.requireQueue(w, ns, q) {
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		azerrors.BadRequest(w, err.Error())
@@ -214,6 +217,9 @@ func (h *Handler) getMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	ns := r.PathValue("ns")
 	q := r.PathValue("q")
+	if !h.requireQueue(w, ns, q) {
+		return
+	}
 	sessionID := r.URL.Query().Get("sessionId")
 	deadLetter := r.URL.Query().Get("deadLetter") == "1"
 	body, ok, err := h.Store.DequeueSBWithMeta(ns, q, sessionID, deadLetter)
@@ -235,6 +241,20 @@ func amqpEndpoint(addr string) string {
 		addr = "127.0.0.1:5672"
 	}
 	return "amqp://" + addr
+}
+
+func (h *Handler) requireQueue(w http.ResponseWriter, ns, queue string) bool {
+	exists, err := h.Store.ServiceBusQueueExists(ns, queue)
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
+		return false
+	}
+	if !exists {
+		azerrors.WriteARM(w, http.StatusNotFound, "MessagingEntityNotFound",
+			"MessagingEntityNotFound: queue '"+queue+"' does not exist in namespace '"+ns+"'.")
+		return false
+	}
+	return true
 }
 
 func (h *Handler) requireDataPlane(w http.ResponseWriter, r *http.Request, action string) bool {

@@ -130,13 +130,13 @@ Open the service matrix for detailed actions and gaps. Full notes and CLI smoke:
     </tr>
     <tr>
       <td>Subscriptions / RGs</td>
-      <td>List/get subscriptions; tenants; management groups lite; ARG; subscription-scope provider LISTs.</td>
+      <td>List/get subscriptions; tenants; management groups lite; ARG; subscription-scope provider LISTs; `GET /subscriptions/{id}/resources` inventory over resource groups and store-backed resources.</td>
       <td>Subscription create/delete; full ARG KQL.</td>
     </tr>
     <tr>
       <td>Authorization</td>
-      <td>Role assignments PUT/GET/LIST/DELETE; group member expansion; built-in GUIDs including Reader-like query/ARG plus AcrPull; root bypass.</td>
-      <td>Custom roles; deny assignments; PIM.</td>
+      <td>Role assignments PUT/GET/LIST/DELETE (including inherited lists and nested storage container scopes); custom role definitions PUT/GET/LIST/DELETE with wildcard action evaluation; group member expansion; built-in GUIDs including Reader-like query/ARG, AcrPull, Role Based Access Control Administrator, and Storage Account Key Operator Service Role; lab principal/role assignment allowlist; root bypass.</td>
+      <td>Deny assignments; PIM; general ABAC condition expressions beyond the lab allowlist.</td>
     </tr>
     <tr>
       <td align="center" valign="middle">Crypto</td>
@@ -147,12 +147,12 @@ Open the service matrix for detailed actions and gaps. Full notes and CLI smoke:
     <tr>
       <td rowspan="6" align="center" valign="middle">Data</td>
       <td>Storage</td>
-      <td>Blob/queue/table Shared Key HMAC + SAS HMAC (`se`, `sp`).</td>
+      <td>Blob/queue/table Shared Key HMAC + SAS HMAC (`se`, `sp`); container-scoped blob RBAC; queue multi-message peek, metadata count, and per-operation queue SAS.</td>
       <td>Files/HNS depth; Azurite multi-port default.</td>
     </tr>
     <tr>
       <td>Cosmos DB</td>
-      <td>Account ARM; in-process NoSQL point read/query lite; change-feed returns current documents.</td>
+      <td>Account ARM; collection metadata (`partitionKey.paths`); in-process NoSQL point read/query lite with partition-key header; change-feed returns current documents; `sqlRoleAssignments` write authorization.</td>
       <td>Multi-API engines; RU/s fidelity; all-versions change feed.</td>
     </tr>
     <tr>
@@ -172,19 +172,19 @@ Open the service matrix for detailed actions and gaps. Full notes and CLI smoke:
     </tr>
     <tr>
       <td>ACR</td>
-      <td>Registry ARM CRUD; Registry V2 blobs/manifests on <code>:4599</code> (SQLite, no DinD); AcrPull pull-only.</td>
+      <td>Registry ARM CRUD; Registry V2 blobs/manifests on <code>:4599</code> (SQLite, no DinD); registry-host-scoped manifests; AcrPull pull-only.</td>
       <td><code>_catalog</code>; chunked PATCH uploads; host docker.sock.</td>
     </tr>
     <tr>
       <td rowspan="3" align="center" valign="middle">Messaging</td>
       <td>Service Bus</td>
-      <td>Queues + topics/subscriptions; AMQP lite; session/dead-letter theatre.</td>
-      <td>Premium sessions depth; JMS.</td>
+      <td>Queues + topics/subscriptions; AMQP lite; missing-queue <code>MessagingEntityNotFound</code>; session/dead-letter theatre.</td>
+      <td>Premium sessions depth; JMS; AMQP peek.</td>
     </tr>
     <tr>
       <td>Event Hubs</td>
-      <td>Namespaces/hubs/consumer groups; HTTP send/receive root Bearer; captured-events list/get for root or Event Hubs Data Receiver / Data Owner.</td>
-      <td>Kafka capture to Blob; Schema Registry.</td>
+      <td>Namespaces/hubs/consumer groups; namespace properties (<code>disableLocalAuth</code>, retention, SKU); namespace-scoped Data Sender/Receiver/Owner; HTTP send; non-destructive retained stream listing (<code>messages</code> and <code>capturedEvents</code> alias).</td>
+      <td>Kafka capture to Blob; Schema Registry; AMQP/Kafka receive.</td>
     </tr>
     <tr>
       <td>Event Grid</td>
@@ -274,7 +274,7 @@ Full graph and request path: [docs/architecture.md](docs/architecture.md). Secur
 | [docs/index.md](docs/index.md) | Architecture, configuration, ops, security posture |
 | [docs/services/](docs/services/index.md) | Per-service APIs, authz notes, CLI smoke |
 | [docs/ops.md](docs/ops.md) | Backup, restore, upgrade, graceful shutdown, CI matrix |
-| [docs/release.md](docs/release.md) | Cutting a release (`v1.3.1`, Hub `latest` / semver) |
+| [docs/release.md](docs/release.md) | Cutting a release (`v1.7.0`, Hub `latest` / semver) |
 | [tests/README.md](tests/README.md) | SDK and Terraform suites (soft-skip when `NOCTAXRIS_AZ_ENDPOINT` unset) |
 
 ## Contributors

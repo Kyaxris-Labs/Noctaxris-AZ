@@ -6,18 +6,18 @@ Implemented lab surface on `127.0.0.1:4599` (HTTP) and `127.0.0.1:5672` (AMQP li
 |---------|--------|-----|----------|
 | Microsoft Entra ID | lab | [entra.md](entra.md) | OIDC/JWKS; v1/v2 token on tenant/`common`/`organizations`; lab OIDC token mint; Graph directory lists and `POST /servicePrincipals`; ROPC password hash; device code with `/device` approval; WIF vs private_key_jwt with FIC bound to `client_id`; Conditional Access at token mint (`AADSTS53003`, include-list scoped); `client_credentials` requires secret or assertion; Graph directory writes gated by directory roles; `addPassword` / `addKey` / owners gated by owner or Application Administrator (`directoryScopeId`) |
 | Managed Identity | lab | [managedidentity.md](managedidentity.md) | User + system-assigned ARM; IMDS mint for known identities with loopback/link-local peers |
-| Subscriptions / resource groups | lab | [subscriptions.md](subscriptions.md) | ARM list/get subscriptions, tenants, MGs, ARG, subscription-scope LISTs |
-| Authorization (RBAC) | lab | [authorization.md](authorization.md) | Role assignments PUT/GET/LIST/DELETE; group expansion; extra built-in GUIDs |
+| Subscriptions / resource groups | lab | [subscriptions.md](subscriptions.md) | ARM list/get subscriptions, tenants, MGs, ARG, subscription-scope LISTs, and resource inventory |
+| Authorization (RBAC) | lab | [authorization.md](authorization.md) | Role assignments PUT/GET/LIST/DELETE (including inherited lists and container scopes); custom role definitions CRUD and wildcard evaluation; built-ins and lab allowlist |
 | Key Vault | lab | [keyvault.md](keyvault.md) | Secrets/keys/certificates (exportable PKCS#8 as same-name secret) + soft-delete; data plane vault `aud` + RBAC |
-| Storage | lab | [storage.md](storage.md) | Blob + queue Shared Key HMAC / SAS HMAC |
+| Storage | lab | [storage.md](storage.md) | Blob + queue Shared Key HMAC / SAS HMAC; container-scoped blob RBAC; queue multi-peek/metadata |
 | Table Storage | lab | [table.md](table.md) | Entity CRUD + OData lite |
-| Cosmos DB | lab | [cosmos.md](cosmos.md) | NoSQL in-process point read/query; change-feed current documents |
+| Cosmos DB | lab | [cosmos.md](cosmos.md) | Collection metadata, partition-key header point read/query lite, change-feed current documents, sqlRoleAssignments authz |
 | Azure SQL | lab | [azuresql.md](azuresql.md) | Server ARM + connection theatre |
 | PostgreSQL | lab | [postgres.md](postgres.md) | Flexible server ARM + theatre |
 | Redis | lab | [rediscache.md](rediscache.md) | Cache ARM + theatre |
-| ACR | lab | [acr.md](acr.md) | Registry ARM + V2 on :4599; AcrPull pull-only |
-| Service Bus | lab | [servicebus.md](servicebus.md) | Queues/topics + AMQP lite (SAS required); connectionString via listKeys |
-| Event Hubs | lab | [eventhubs.md](eventhubs.md) | Namespaces/hubs + HTTP messages (Data Sender/Receiver/Owner or root); captured-events for Data Receiver / Data Owner |
+| ACR | lab | [acr.md](acr.md) | Registry ARM + V2 on :4599; registry-host-scoped manifests; AcrPull pull-only |
+| Service Bus | lab | [servicebus.md](servicebus.md) | Queues/topics + AMQP lite (SAS required); missing entity `MessagingEntityNotFound`; connectionString via listKeys |
+| Event Hubs | lab | [eventhubs.md](eventhubs.md) | Namespaces/hubs + namespace properties + HTTP send/retained stream listing (Data Sender/Receiver/Owner or root) |
 | Event Grid | lab | [eventgrid.md](eventgrid.md) | Topics + allowlisted egress delivery |
 | Virtual Network | lab | [network.md](network.md) | VNet ARM lite |
 | NSG / NIC | lab | [nsg.md](nsg.md) / [nic.md](nic.md) | ARM lite |

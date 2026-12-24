@@ -190,7 +190,9 @@ func SASPermits(sp, method, path string) bool {
 	case "queue":
 		switch method {
 		case http.MethodGet, http.MethodHead:
-			return has("rp")
+			// Plain GET consumes and requires p. Use SASPermitsRequest for
+			// query-aware peek/metadata checks (which require r).
+			return has("p")
 		case http.MethodPut:
 			return has("cw")
 		case http.MethodPost:
@@ -224,6 +226,34 @@ func SASPermits(sp, method, path string) bool {
 	}
 }
 
+// SASPermitsRequest reports whether signed permissions sp allow a request,
+// including queue operation queries: peek (peekonly=true or comp=peek) and
+// comp=metadata require r; plain GET consumes and requires p. Other services
+// defer to SASPermits.
+func SASPermitsRequest(sp string, r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	path := r.URL.Path
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	method := strings.ToUpper(r.Method)
+	if len(parts) >= 2 && strings.EqualFold(parts[0], "queue") &&
+		(method == http.MethodGet || method == http.MethodHead) {
+		sp = strings.ToLower(strings.TrimSpace(sp))
+		if sp == "" {
+			return false
+		}
+		q := r.URL.Query()
+		comp := strings.ToLower(strings.TrimSpace(q.Get("comp")))
+		peek := strings.EqualFold(strings.TrimSpace(q.Get("peekonly")), "true") || comp == "peek"
+		if peek || comp == "metadata" {
+			return strings.ContainsRune(sp, 'r')
+		}
+		return strings.ContainsRune(sp, 'p')
+	}
+	return SASPermits(sp, method, path)
+}
+
 // VerifyStorageSAS HMAC-verifies sig with the storage account key, parses se as expiry,
 // rejects unparseable or elapsed se, and honors sp. Missing key material fails closed.
 func VerifyStorageSAS(accountKey string, r *http.Request, now time.Time) bool {
@@ -254,7 +284,7 @@ func VerifyStorageSAS(accountKey string, r *http.Request, now time.Time) bool {
 			return false
 		}
 	}
-	if !SASPermits(q.Get("sp"), r.Method, r.URL.Path) {
+	if !SASPermitsRequest(q.Get("sp"), r) {
 		return false
 	}
 	return VerifyStorageSharedKey(accountKey, StorageSASStringToSign(r), sig)

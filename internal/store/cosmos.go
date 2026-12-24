@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"strings"
 )
 
 // UpsertCosmosAccount creates a Cosmos account with a sealed key.
@@ -89,8 +90,12 @@ func (s *Store) CreateCosmosDatabase(account, name string) error {
 
 // CreateCosmosContainer creates a container.
 func (s *Store) CreateCosmosContainer(account, database, name, partitionKey string) error {
+	partitionKey = strings.TrimSpace(partitionKey)
 	if partitionKey == "" {
 		partitionKey = "/id"
+	}
+	if !strings.HasPrefix(partitionKey, "/") {
+		partitionKey = "/" + partitionKey
 	}
 	_, err := s.db.Exec(`
 INSERT INTO cosmos_containers (account, database_name, name, partition_key)
@@ -98,6 +103,20 @@ VALUES (?, ?, ?, ?)
 ON CONFLICT(account, database_name, name) DO UPDATE SET partition_key=excluded.partition_key`,
 		account, database, name, partitionKey)
 	return err
+}
+
+// GetCosmosContainer loads a container's stored partition key path.
+func (s *Store) GetCosmosContainer(account, database, container string) (partitionKey string, ok bool, err error) {
+	err = s.db.QueryRow(`
+SELECT partition_key FROM cosmos_containers
+WHERE account = ? AND database_name = ? AND name = ?`, account, database, container).Scan(&partitionKey)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return partitionKey, true, nil
 }
 
 // UpsertCosmosItem upserts an item.

@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -69,6 +70,67 @@ func TestLabControlsRootOnly(t *testing.T) {
 	bad := postLab(t, h, "/_noctaxris-az/lab/eventgrid/heldEvents", cfg.RootAccessToken, `{"topic":"orders","events":[{"subject":"a"}]}`)
 	if bad.Code != http.StatusBadRequest {
 		t.Fatalf("held missing type status=%d body=%s", bad.Code, bad.Body.String())
+	}
+}
+
+func TestLabControlsRoleAssignmentAllowlistRoles(t *testing.T) {
+	srv, cfg, st := standaloneServerStore(t, true)
+	h := srv.Handler()
+	roleID := "/providers/Microsoft.Authorization/roleDefinitions/4633458b-17de-408a-b874-0445c86b69e6"
+	allowBody := `{"writerPrincipalId":"writer-1","resourceType":"Microsoft.KeyVault/vaults","allowedPrincipalIds":["user-1"],"allowedRoleDefinitionIds":["` + roleID + `"]}`
+	ok := postLab(t, h, "/_noctaxris-az/lab/roleAssignmentAllowlist", cfg.RootAccessToken, allowBody)
+	if ok.Code != http.StatusOK {
+		t.Fatalf("role allowlist status=%d body=%s", ok.Code, ok.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(ok.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	echoed, _ := resp["allowedRoleDefinitionIds"].([]any)
+	if len(echoed) != 1 || echoed[0] != roleID {
+		t.Fatalf("response role echo = %#v", resp)
+	}
+	principals, roles, restricted, err := st.RoleAssignmentAllowlistWithRoles("writer-1", "Microsoft.KeyVault/vaults")
+	if err != nil || !restricted || len(principals) != 1 || principals[0] != "user-1" {
+		t.Fatalf("stored principals=%v restricted=%v err=%v", principals, restricted, err)
+	}
+	if roles == nil || len(roles) != 1 || roles[0] != roleID {
+		t.Fatalf("stored roles=%#v", roles)
+	}
+
+	// Omitted allowedRoleDefinitionIds leaves role restriction inactive.
+	noRolesBody := `{"writerPrincipalId":"writer-2","resourceType":"Microsoft.KeyVault/vaults","allowedPrincipalIds":["user-1"]}`
+	noRoles := postLab(t, h, "/_noctaxris-az/lab/roleAssignmentAllowlist", cfg.RootAccessToken, noRolesBody)
+	if noRoles.Code != http.StatusOK {
+		t.Fatalf("no role allowlist status=%d body=%s", noRoles.Code, noRoles.Body.String())
+	}
+	var noRolesResp map[string]any
+	if err := json.Unmarshal(noRoles.Body.Bytes(), &noRolesResp); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := noRolesResp["allowedRoleDefinitionIds"]; present {
+		t.Fatalf("omitted roles must not be echoed: %#v", noRolesResp)
+	}
+	if _, roles, restricted, err := st.RoleAssignmentAllowlistWithRoles("writer-2", "Microsoft.KeyVault/vaults"); err != nil || !restricted || roles != nil {
+		t.Fatalf("writer-2 roles=%#v restricted=%v err=%v", roles, restricted, err)
+	}
+
+	// Explicit empty array activates role restriction with no allowed roles.
+	emptyRolesBody := `{"writerPrincipalId":"writer-3","resourceType":"Microsoft.KeyVault/vaults","allowedPrincipalIds":["user-1"],"allowedRoleDefinitionIds":[]}`
+	emptyRoles := postLab(t, h, "/_noctaxris-az/lab/roleAssignmentAllowlist", cfg.RootAccessToken, emptyRolesBody)
+	if emptyRoles.Code != http.StatusOK {
+		t.Fatalf("empty role allowlist status=%d body=%s", emptyRoles.Code, emptyRoles.Body.String())
+	}
+	if _, roles, restricted, err := st.RoleAssignmentAllowlistWithRoles("writer-3", "Microsoft.KeyVault/vaults"); err != nil || !restricted || roles == nil || len(roles) != 0 {
+		t.Fatalf("writer-3 roles=%#v restricted=%v err=%v", roles, restricted, err)
+	}
+
+	cleared := postLab(t, h, "/_noctaxris-az/lab/roleAssignmentAllowlist", cfg.RootAccessToken, `{"writerPrincipalId":"writer-1","clear":true}`)
+	if cleared.Code != http.StatusOK {
+		t.Fatalf("clear status=%d body=%s", cleared.Code, cleared.Body.String())
+	}
+	if principals, roles, restricted, err := st.RoleAssignmentAllowlistWithRoles("writer-1", "Microsoft.KeyVault/vaults"); err != nil || restricted || principals != nil || roles != nil {
+		t.Fatalf("clear principals=%v roles=%#v restricted=%v err=%v", principals, roles, restricted, err)
 	}
 }
 

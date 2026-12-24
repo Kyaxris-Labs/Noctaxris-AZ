@@ -33,6 +33,7 @@ const (
 	perfDetach      = 0x16
 	perfEnd         = 0x17
 	perfClose       = 0x18
+	perfError       = 0x1d
 )
 
 // Start listens for AMQP 1.0 lite connections until ctx is cancelled.
@@ -234,6 +235,15 @@ func (s *session) onFrame(c net.Conn, f frame) error {
 		if !authn.VerifyServiceBusSAS(want, s.sasToken, "", time.Now().UTC()) {
 			return fmt.Errorf("sas token invalid")
 		}
+		exists, err := s.store.ServiceBusQueueExists(ns, queue)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			delete(s.links, handle)
+			return writeDetachError(c, f.channel, handle, "amqp:not-found",
+				"MessagingEntityNotFound: queue '"+queue+"' does not exist in namespace '"+ns+"'.")
+		}
 		s.links[handle] = &link{
 			name:      name,
 			handle:    handle,
@@ -425,6 +435,30 @@ func writePerformative(w io.Writer, channel uint16, code byte, fields []any) err
 	return writeFrame(w, channel, body)
 }
 
+// symbol is an AMQP symbol encoded with the symbol constructor.
+type symbol string
+
+// describedValue is a nested described composite such as the AMQP error type.
+type describedValue struct {
+	code   byte
+	fields []any
+}
+
+func amqpError(condition symbol, description string) describedValue {
+	return describedValue{
+		code:   perfError,
+		fields: []any{condition, description, nil},
+	}
+}
+
+func writeDetachError(w io.Writer, channel uint16, handle uint32, condition symbol, description string) error {
+	return writePerformative(w, channel, perfDetach, []any{
+		handle,
+		true, // closed
+		amqpError(condition, description),
+	})
+}
+
 func writeTransfer(w io.Writer, channel uint16, handle, deliveryID uint32, payload []byte) error {
 	body := encodeDescribedList(perfTransfer, []any{
 		handle,
@@ -500,6 +534,23 @@ func encodeValue(v any) []byte {
 		out = append(out, tmp...)
 		out = append(out, sb...)
 		return out
+	case symbol:
+		sb := []byte(t)
+		if len(sb) < 256 {
+			out := make([]byte, 0, 2+len(sb))
+			out = append(out, 0xa3, byte(len(sb)))
+			out = append(out, sb...)
+			return out
+		}
+		out := make([]byte, 0, 5+len(sb))
+		out = append(out, 0xb3)
+		tmp := make([]byte, 4)
+		binary.BigEndian.PutUint32(tmp, uint32(len(sb)))
+		out = append(out, tmp...)
+		out = append(out, sb...)
+		return out
+	case describedValue:
+		return encodeDescribedList(t.code, t.fields)
 	case []byte:
 		if len(t) < 256 {
 			out := make([]byte, 0, 2+len(t))
@@ -735,6 +786,24 @@ func parseValue(b []byte) (any, int, []byte, error) {
 		n := int(binary.BigEndian.Uint32(b[1:5]))
 		if len(b) < 5+n {
 			return nil, 0, nil, fmt.Errorf("trunc str32")
+		}
+		return string(b[5 : 5+n]), 5 + n, b[5+n:], nil
+	case 0xa3:
+		if len(b) < 2 {
+			return nil, 0, nil, fmt.Errorf("short sym8")
+		}
+		n := int(b[1])
+		if len(b) < 2+n {
+			return nil, 0, nil, fmt.Errorf("trunc sym8")
+		}
+		return string(b[2 : 2+n]), 2 + n, b[2+n:], nil
+	case 0xb3:
+		if len(b) < 5 {
+			return nil, 0, nil, fmt.Errorf("short sym32")
+		}
+		n := int(binary.BigEndian.Uint32(b[1:5]))
+		if len(b) < 5+n {
+			return nil, 0, nil, fmt.Errorf("trunc sym32")
 		}
 		return string(b[5 : 5+n]), 5 + n, b[5+n:], nil
 	case 0xc1, 0xd1: // map

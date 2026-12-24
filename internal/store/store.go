@@ -60,6 +60,9 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE device_codes ADD COLUMN approved INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE refresh_tokens ADD COLUMN audience TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE standalone_subscriptions ADD COLUMN refresh_token TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE role_assignment_target_allowlist_writers ADD COLUMN roles_restricted INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE role_assignment_target_allowlist_writers ADD COLUMN allowed_role_definition_ids_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE eventhubs_namespaces ADD COLUMN properties_json TEXT NOT NULL DEFAULT '{}'`)
 	var n int
 	if err := s.db.QueryRow(`SELECT COUNT(1) FROM schema_version`).Scan(&n); err != nil {
 		return err

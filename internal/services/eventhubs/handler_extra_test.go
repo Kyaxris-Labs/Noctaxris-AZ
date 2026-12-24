@@ -1,6 +1,7 @@
 package eventhubs_test
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -78,20 +79,33 @@ func TestEventHubsHubMessagesAndGet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer gmr.Body.Close()
-	if gmr.StatusCode != 200 {
-		t.Fatalf("get msg %d", gmr.StatusCode)
-	}
 	b, _ := io.ReadAll(gmr.Body)
-	if string(b) != "eh-body" {
-		t.Fatalf("%q", b)
+	gmr.Body.Close()
+	if gmr.StatusCode != 200 {
+		t.Fatalf("get msg %d %s", gmr.StatusCode, b)
 	}
-	empty, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/messages", nil)
-	auth(empty)
-	er, _ := http.DefaultClient.Do(empty)
+	var stream struct {
+		Value []struct {
+			ID           int64  `json:"id"`
+			PartitionID  string `json:"partitionId"`
+			EnqueuedTime string `json:"enqueuedTime"`
+			Body         string `json:"body"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal(b, &stream); err != nil {
+		t.Fatalf("get msg JSON %v body=%s", err, b)
+	}
+	if len(stream.Value) != 1 || stream.Value[0].Body != "eh-body" || stream.Value[0].PartitionID != "0" ||
+		stream.Value[0].ID <= 0 || stream.Value[0].EnqueuedTime == "" {
+		t.Fatalf("stream %#v", stream)
+	}
+	again, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/messages", nil)
+	auth(again)
+	er, _ := http.DefaultClient.Do(again)
+	eb, _ := io.ReadAll(er.Body)
 	er.Body.Close()
-	if er.StatusCode != http.StatusNoContent {
-		t.Fatalf("empty %d", er.StatusCode)
+	if er.StatusCode != http.StatusOK || !strings.Contains(string(eb), "eh-body") {
+		t.Fatalf("non-destructive reread %d %s", er.StatusCode, eb)
 	}
 	capReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/capturedEvents", nil)
 	auth(capReq)
@@ -333,8 +347,16 @@ func TestEventHubsHTTPMessagesDataPlaneRoles(t *testing.T) {
 		t.Fatalf("Data Receiver receive %d", grr.StatusCode)
 	}
 	body, _ := io.ReadAll(grr.Body)
-	if string(body) != "sender-ok" {
-		t.Fatalf("receive body %q", body)
+	var recvStream struct {
+		Value []struct {
+			Body string `json:"body"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal(body, &recvStream); err != nil {
+		t.Fatalf("receive body JSON %v: %s", err, body)
+	}
+	if len(recvStream.Value) != 1 || recvStream.Value[0].Body != "sender-ok" {
+		t.Fatalf("receive stream %#v", recvStream)
 	}
 
 	outsiderTok, _, err := es.MintAccessToken("not-assigned", authn.AudienceEventHubs)
@@ -375,7 +397,7 @@ func TestEventHubsCapturedEventsAuthorizedReader(t *testing.T) {
 			RootClientID:    "r",
 			RootAccessToken: "tok",
 			Tokens:          st,
-			JWT:            es,
+			JWT:             es,
 		},
 		Authz: &authz.Evaluator{Assignments: st},
 	}

@@ -55,6 +55,20 @@ ORDER BY id ASC LIMIT 1`, namespace, queue, dl).Scan(&id, &body)
 	return body, true, nil
 }
 
+// ServiceBusQueueExists reports whether a queue exists in a Service Bus namespace.
+func (s *Store) ServiceBusQueueExists(namespace, queue string) (bool, error) {
+	var one int
+	err := s.db.QueryRow(`
+SELECT 1 FROM servicebus_queues WHERE namespace = ? AND name = ?`, namespace, queue).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // CreateServiceBusTopic creates a topic.
 func (s *Store) CreateServiceBusTopic(namespace, name string) error {
 	_, err := s.db.Exec(`INSERT OR IGNORE INTO servicebus_topics (namespace, name) VALUES (?, ?)`, namespace, name)

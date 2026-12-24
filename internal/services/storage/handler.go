@@ -320,18 +320,43 @@ func (h *Handler) getQueueMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	peek := strings.EqualFold(q.Get("peekonly"), "true") || q.Get("comp") == "peek"
-	if peek {
-		body, ok, err := h.Store.Peek(account, queue)
+	comp := strings.ToLower(strings.TrimSpace(q.Get("comp")))
+	if comp == "metadata" {
+		count, err := h.Store.CountVisibleQueueMessages(account, queue)
 		if err != nil {
 			azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
 			return
 		}
+		w.Header().Set("x-ms-approximate-messages-count", strconv.Itoa(count))
+		w.Header().Set("x-ms-queue-name", queue)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"approximateMessagesCount": count,
+			"queue":                    queue,
+		})
+		return
+	}
+	peek := strings.EqualFold(strings.TrimSpace(q.Get("peekonly")), "true") || comp == "peek"
+	if peek {
+		limit, ok := parseNumOfMessages(q.Get("numofmessages"))
 		if !ok {
+			azerrors.StorageError(w, http.StatusBadRequest, "InvalidInput", "invalid numofmessages")
+			return
+		}
+		msgs, err := h.Store.PeekN(account, queue, limit)
+		if err != nil {
+			azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+			return
+		}
+		if len(msgs) == 0 {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"MessageText": body})
+		writeQueueMessages(w, http.StatusOK, msgs)
+		return
+	}
+	limit, ok := parseNumOfMessages(q.Get("numofmessages"))
+	if !ok {
+		azerrors.StorageError(w, http.StatusBadRequest, "InvalidInput", "invalid numofmessages")
 		return
 	}
 	vis := 0
@@ -343,16 +368,54 @@ func (h *Handler) getQueueMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		vis = n
 	}
-	body, ok, err := h.Store.Dequeue(account, queue, vis)
-	if err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
-		return
+	msgs := make([]string, 0, limit)
+	for len(msgs) < limit {
+		body, ok, err := h.Store.Dequeue(account, queue, vis)
+		if err != nil {
+			azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+			return
+		}
+		if !ok {
+			break
+		}
+		msgs = append(msgs, body)
 	}
-	if !ok {
+	if len(msgs) == 0 {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"MessageText": body})
+	writeQueueMessages(w, http.StatusOK, msgs)
+}
+
+// parseNumOfMessages parses the queue numofmessages query: default 1, clamp 32,
+// non-positive or non-numeric values are invalid.
+func parseNumOfMessages(raw string) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 1, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	if n > 32 {
+		n = 32
+	}
+	return n, true
+}
+
+func writeQueueMessages(w http.ResponseWriter, code int, msgs []string) {
+	type message struct {
+		MessageText string `json:"MessageText"`
+	}
+	items := make([]message, 0, len(msgs))
+	for _, m := range msgs {
+		items = append(items, message{MessageText: m})
+	}
+	writeJSON(w, code, map[string]any{
+		"MessageText": msgs[0],
+		"Messages":    items,
+	})
 }
 
 func (h *Handler) authorizeDataPlane(w http.ResponseWriter, r *http.Request, account string) bool {
@@ -379,7 +442,6 @@ func (h *Handler) authorizeDataPlane(w http.ResponseWriter, r *http.Request, acc
 		}
 		return true
 	}
-	action := storageDataAction(r)
 	sub, rg, _, exists, err := h.Store.GetStorageAccountByName(account)
 	if err != nil {
 		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
@@ -390,7 +452,7 @@ func (h *Handler) authorizeDataPlane(w http.ResponseWriter, r *http.Request, acc
 		h.rejectUnresolvedStorageAccount(w, r)
 		return false
 	}
-	scope := storageAccountScope(sub, rg, account)
+	action, scope := storageDataAuthorization(r, storageAccountScope(sub, rg, account))
 	if _, ok := azauth.RequireDataPlaneBearer(w, r, h.Auth, h.Authz, authn.Principal.AllowsStorage, action, scope); !ok {
 		return false
 	}
@@ -418,6 +480,52 @@ func (h *Handler) rejectUnresolvedStorageAccount(w http.ResponseWriter, r *http.
 
 func storageAccountScope(sub, rg, name string) string {
 	return "/subscriptions/" + sub + "/resourceGroups/" + rg + "/providers/Microsoft.Storage/storageAccounts/" + name
+}
+
+// storageDataAuthorization computes the RBAC action and scope for a Storage
+// data-plane request. Blob container and blob paths evaluate at container scope
+// so container-scoped role assignments authorize only that container; listing
+// containers and queue paths evaluate at account scope.
+func storageDataAuthorization(r *http.Request, accountScope string) (action, scope string) {
+	path := ""
+	method := http.MethodGet
+	if r != nil {
+		method = strings.ToUpper(r.Method)
+		if r.URL != nil {
+			path = r.URL.Path
+		}
+	}
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) >= 2 && strings.EqualFold(parts[0], "blob") {
+		if len(parts) == 2 {
+			// GET/HEAD /blob/{account}: list containers at account scope.
+			return "Microsoft.Storage/storageAccounts/blobServices/containers/read", accountScope
+		}
+		containerScope := accountScope + "/blobServices/default/containers/" + parts[2]
+		if len(parts) >= 4 {
+			// Blob path: /blob/{account}/{container}/{blob}
+			switch method {
+			case http.MethodGet, http.MethodHead:
+				return "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read", containerScope
+			case http.MethodDelete:
+				return "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete", containerScope
+			default:
+				return "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write", containerScope
+			}
+		}
+		// Container path: /blob/{account}/{container}
+		switch method {
+		case http.MethodGet, http.MethodHead:
+			return "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read", containerScope
+		case http.MethodPut:
+			return "Microsoft.Storage/storageAccounts/blobServices/containers/write", containerScope
+		case http.MethodDelete:
+			return "Microsoft.Storage/storageAccounts/blobServices/containers/delete", containerScope
+		default:
+			return "Microsoft.Storage/storageAccounts/blobServices/containers/write", containerScope
+		}
+	}
+	return storageDataAction(r), accountScope
 }
 
 func storageDataAction(r *http.Request) string {

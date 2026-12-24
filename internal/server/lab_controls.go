@@ -30,10 +30,11 @@ func (s *Server) handleRoleAssignmentAllowlist(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req struct {
-		WriterPrincipalID   string   `json:"writerPrincipalId"`
-		ResourceType        string   `json:"resourceType"`
-		AllowedPrincipalIDs []string `json:"allowedPrincipalIds"`
-		Clear               bool     `json:"clear"`
+		WriterPrincipalID        string    `json:"writerPrincipalId"`
+		ResourceType             string    `json:"resourceType"`
+		AllowedPrincipalIDs      []string  `json:"allowedPrincipalIds"`
+		AllowedRoleDefinitionIDs *[]string `json:"allowedRoleDefinitionIds"`
+		Clear                    bool      `json:"clear"`
 	}
 	if err := decodeLabJSON(r, &req); err != nil {
 		azerrors.BadRequest(w, err.Error())
@@ -56,17 +57,25 @@ func (s *Server) handleRoleAssignmentAllowlist(w http.ResponseWriter, r *http.Re
 	if req.Clear {
 		err = s.store.ClearRoleAssignmentAllowlist(writer, resourceType)
 	} else {
-		err = s.store.ReplaceRoleAssignmentAllowlist(writer, resourceType, req.AllowedPrincipalIDs)
+		var allowedRoles []string
+		if req.AllowedRoleDefinitionIDs != nil {
+			allowedRoles = append(make([]string, 0, len(*req.AllowedRoleDefinitionIDs)), (*req.AllowedRoleDefinitionIDs)...)
+		}
+		err = s.store.ReplaceRoleAssignmentAllowlistWithRoles(writer, resourceType, req.AllowedPrincipalIDs, allowedRoles)
 	}
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", "Unable to store the role assignment allowlist.")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"writerPrincipalId": writer,
 		"resourceType":      resourceType,
 		"cleared":           req.Clear,
-	})
+	}
+	if req.AllowedRoleDefinitionIDs != nil {
+		resp["allowedRoleDefinitionIds"] = *req.AllowedRoleDefinitionIDs
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleHeldEventGridEvents(w http.ResponseWriter, r *http.Request) {
