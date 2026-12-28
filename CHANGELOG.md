@@ -4,7 +4,7 @@
 
 ## 1.8.1
 
-Patch after 1.8.0: protocol and fidelity fixes from the post-release audit across Storage, Cosmos DB, Service Bus, Event Hubs metadata, Event Grid, ACR, Key Vault, Graph/Entra, RBAC/ARM and server metadata.
+Patch after 1.8.0: protocol and fidelity fixes from the post-release audit across Storage, Cosmos DB, Service Bus, Event Hubs metadata, Event Grid, ACR, Key Vault, Graph/Entra, RBAC/ARM and server metadata. Docker Hub: `kyaxris/noctaxris-az` (`1.8.1`, `1.8`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
 
 - Storage: persisted blob/container/queue Creation-Time/Last-Modified, `x-ms-server-encrypted: true` and XML `ServerEncrypted` true, metadata/tags `comp=metadata`/`comp=tags`, origin-aware XML `ServiceEndpoint` without internal listener leaks, SAS permission denial mapped to 403 `AuthorizationPermissionMismatch` while tampered/expired SAS stays `AuthenticationFailed`, standard container-properties XML with SAS, and distinct stable `key1`/`key2` account keys.
 - Cosmos DB: SDK discovery feeds (`GET /dbs`, `GET /dbs/{db}/colls`), expanded SQL query filters/parameters/projections/aggregates including `SELECT VALUE COUNT(1)`, distinct stable master/read-only keys, `/readonlykeys` and `/listConnectionStrings` parity, and all key values accepted for master HMAC and legacy account-key auth.

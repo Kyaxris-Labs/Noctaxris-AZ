@@ -168,7 +168,7 @@ jobs:
           curl -fsSk -H "$AUTH" -H "Content-Type: application/json" \
             -X PUT \
             -d '{"value":"smoke-core"}' \
-            "${EP}/keyvault/kv-ci/secrets/demo" | grep -q demo
+            "${EP}/keyvault/kv-ci/secrets/demo?api-version=7.4" | grep -q demo
       - name: Audit hygiene (root token absent)
         env:
           ROOT_TOKEN: ${{ env.ROOT_TOKEN }}
