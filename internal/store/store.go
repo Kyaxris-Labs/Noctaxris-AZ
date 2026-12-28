@@ -115,6 +115,9 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`UPDATE blobs SET updated_at = created_at WHERE updated_at = ''`)
 	_, _ = s.db.Exec(`UPDATE storage_queues SET created_at = ?, updated_at = ? WHERE created_at = ''`, stamp, stamp)
 	_, _ = s.db.Exec(`UPDATE storage_queues SET updated_at = created_at WHERE updated_at = ''`)
+	if err := s.normalizeQueueVisibilityStamps(); err != nil {
+		return err
+	}
 	var n int
 	if err := s.db.QueryRow(`SELECT COUNT(1) FROM schema_version`).Scan(&n); err != nil {
 		return err

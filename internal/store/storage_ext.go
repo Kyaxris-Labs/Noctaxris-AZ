@@ -158,10 +158,7 @@ WHERE account = ? AND queue = ? AND id = ?`, account, queue, id).Scan(&m.ID, &m.
 // requested visibility timeout. It returns false when the message is missing.
 func (s *Store) UpdateQueueMessage(account, queue string, id int64, body string, visibilityTimeoutSec int) (bool, error) {
 	now := time.Now().UTC()
-	visibleAfter := ""
-	if visibilityTimeoutSec > 0 {
-		visibleAfter = now.Add(time.Duration(visibilityTimeoutSec) * time.Second).Format(time.RFC3339)
-	}
+	visibleAfter := queueVisibleAfter(now, visibilityTimeoutSec)
 	res, err := s.db.Exec(`UPDATE storage_queue_messages
 SET body = ?, visible_after = ? WHERE account = ? AND queue = ? AND id = ?`,
 		body, visibleAfter, account, queue, id)
@@ -194,7 +191,7 @@ func (s *Store) PeekMessages(account, queue string, limit int) ([]QueueMessage, 
 	if limit <= 0 {
 		return nil, nil
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
+	now := queueVisibilityNow()
 	rows, err := s.db.Query(`
 SELECT id, body, inserted_at FROM storage_queue_messages
 WHERE account = ? AND queue = ?
@@ -227,7 +224,7 @@ func (s *Store) DequeueMessages(account, queue string, limit int, visibilityTime
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UTC()
-	nowStr := now.Format(time.RFC3339)
+	nowStr := queueVisibilityStamp(now)
 	var out []QueueMessage
 	for len(out) < limit {
 		var m QueueMessage
@@ -243,7 +240,7 @@ ORDER BY id ASC LIMIT 1`, account, queue, nowStr).Scan(&m.ID, &m.Body, &m.Insert
 			return nil, err
 		}
 		if visibilityTimeoutSec > 0 {
-			vis := now.Add(time.Duration(visibilityTimeoutSec) * time.Second).Format(time.RFC3339)
+			vis := queueVisibleAfter(now, visibilityTimeoutSec)
 			if _, err := tx.Exec(`UPDATE storage_queue_messages SET visible_after = ? WHERE id = ?`, vis, m.ID); err != nil {
 				return nil, err
 			}

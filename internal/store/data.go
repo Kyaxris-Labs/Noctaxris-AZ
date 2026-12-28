@@ -557,7 +557,7 @@ func (s *Store) PeekN(account, queue string, limit int) ([]string, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
+	now := queueVisibilityNow()
 	rows, err := s.db.Query(`
 SELECT body FROM storage_queue_messages
 WHERE account = ? AND queue = ?
@@ -592,7 +592,7 @@ func (s *Store) Peek(account, queue string) (body string, ok bool, err error) {
 
 // CountVisibleQueueMessages returns how many queue messages are currently visible.
 func (s *Store) CountVisibleQueueMessages(account, queue string) (int, error) {
-	now := time.Now().UTC().Format(time.RFC3339)
+	now := queueVisibilityNow()
 	var n int
 	err := s.db.QueryRow(`
 SELECT COUNT(1) FROM storage_queue_messages
@@ -610,7 +610,7 @@ func (s *Store) Dequeue(account, queue string, visibilityTimeoutSec int) (body s
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UTC()
-	nowStr := now.Format(time.RFC3339)
+	nowStr := queueVisibilityStamp(now)
 	var id int64
 	err = tx.QueryRow(`
 SELECT id, body FROM storage_queue_messages
@@ -624,7 +624,7 @@ ORDER BY id ASC LIMIT 1`, account, queue, nowStr).Scan(&id, &body)
 		return "", false, err
 	}
 	if visibilityTimeoutSec > 0 {
-		vis := now.Add(time.Duration(visibilityTimeoutSec) * time.Second).Format(time.RFC3339)
+		vis := queueVisibleAfter(now, visibilityTimeoutSec)
 		if _, err := tx.Exec(`UPDATE storage_queue_messages SET visible_after = ? WHERE id = ?`, vis, id); err != nil {
 			return "", false, err
 		}
