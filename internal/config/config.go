@@ -538,7 +538,22 @@ func OriginFromRequest(r *http.Request) string {
 	if forwarded := strings.ToLower(firstForwardedValue(r.Header.Get("X-Forwarded-Proto"))); forwarded == "http" || forwarded == "https" {
 		scheme = forwarded
 	}
-	return scheme + "://" + host
+	origin := scheme + "://" + host
+	if prefix := validForwardedPrefix(firstForwardedValue(r.Header.Get("X-Forwarded-Prefix"))); prefix != "" {
+		origin += prefix
+	}
+	return origin
+}
+
+func validForwardedPrefix(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 256 || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+		return ""
+	}
+	if strings.ContainsAny(raw, "?#\\ \t\r\n") || strings.Contains(raw, "..") {
+		return ""
+	}
+	return strings.TrimRight(raw, "/")
 }
 
 func firstForwardedValue(raw string) string {

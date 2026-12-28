@@ -514,7 +514,7 @@ func (b *EventHubsBackend) authorize(conn *Conn, ns, hub, cg, right string) bool
 			if !e.Principal.AllowsEventHubs() {
 				continue
 			}
-			if b.aadAuthorized(e.Principal, ns, right) {
+			if b.aadAuthorized(e.Principal, ns, hub, right) {
 				return true
 			}
 			continue
@@ -546,7 +546,7 @@ func (b *EventHubsBackend) authorize(conn *Conn, ns, hub, cg, right string) bool
 	return false
 }
 
-func (b *EventHubsBackend) aadAuthorized(p authn.Principal, ns, right string) bool {
+func (b *EventHubsBackend) aadAuthorized(p authn.Principal, ns, hub, right string) bool {
 	rows, err := b.Store.ListEventHubsNamespacesByName(ns)
 	if err != nil || len(rows) == 0 {
 		return false
@@ -558,6 +558,9 @@ func (b *EventHubsBackend) aadAuthorized(p authn.Principal, ns, right string) bo
 		}
 		if b.Authz == nil {
 			return false
+		}
+		if strings.TrimSpace(hub) != "" {
+			scope += "/eventhubs/" + strings.TrimSpace(hub)
 		}
 		switch right {
 		case "send":
@@ -1138,7 +1141,7 @@ func ehManagementAuthorize(b *EventHubsBackend, conn *Conn, hub, securityToken s
 					if _, ok, err := b.Store.GetEventHubInfo(key, hub); err != nil || !ok {
 						continue
 					}
-					if b.aadAuthorized(p, row.Name, "manage") {
+					if b.aadAuthorized(p, row.Name, hub, "manage") {
 						return row, true, true
 					}
 				}

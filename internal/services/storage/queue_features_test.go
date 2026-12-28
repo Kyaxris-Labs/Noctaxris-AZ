@@ -256,7 +256,7 @@ func TestQueuePeekCapAndReceiveDefaultSingle(t *testing.T) {
 	}
 
 	// Plain receive without peek consumes exactly one message by default.
-	code, _, raw = doQueueRequest(t, http.MethodGet, base, "", sign)
+	code, _, raw = doQueueRequest(t, http.MethodGet, base+"?numofmessages=1", "", sign)
 	if code != http.StatusOK {
 		t.Fatalf("receive default code=%d body=%s", code, raw)
 	}
@@ -350,7 +350,7 @@ func TestQueueSASPerOperationHTTP(t *testing.T) {
 		t.Fatalf("r comp=peek code=%d body=%s", code, raw)
 	}
 	assertQueueTexts(t, decodeQueueResponse(t, raw), "m1")
-	if code, _, raw := doQueueRequest(t, http.MethodGet, base, "", sasSigner("r")); code != http.StatusForbidden {
+	if code, _, raw := doQueueRequest(t, http.MethodGet, base+"/messages", "", sasSigner("r")); code != http.StatusForbidden {
 		t.Fatalf("r plain receive code=%d body=%s, want 403", code, raw)
 	}
 	if code, _, raw := doQueueRequest(t, http.MethodPost, base, `{"MessageText":"nope"}`, sasSigner("r")); code != http.StatusForbidden {
@@ -361,7 +361,7 @@ func TestQueueSASPerOperationHTTP(t *testing.T) {
 	}
 
 	// sp=p allows plain receive, but not peek, metadata, or add.
-	for _, query := range []string{"?peekonly=true", "?comp=peek", "?comp=metadata"} {
+	for _, query := range []string{"/messages?peekonly=true", "?comp=peek", "?comp=metadata"} {
 		if code, _, raw := doQueueRequest(t, http.MethodGet, base+query, "", sasSigner("p")); code != http.StatusForbidden {
 			t.Fatalf("p %s code=%d body=%s, want 403", query, code, raw)
 		}
@@ -369,7 +369,7 @@ func TestQueueSASPerOperationHTTP(t *testing.T) {
 	if code, _, raw := doQueueRequest(t, http.MethodPost, base, `{"MessageText":"nope"}`, sasSigner("p")); code != http.StatusForbidden {
 		t.Fatalf("p add code=%d body=%s, want 403", code, raw)
 	}
-	code, _, raw = doQueueRequest(t, http.MethodGet, base, "", sasSigner("p"))
+	code, _, raw = doQueueRequest(t, http.MethodGet, base+"?numofmessages=1", "", sasSigner("p"))
 	if code != http.StatusOK {
 		t.Fatalf("p receive code=%d body=%s", code, raw)
 	}
@@ -392,7 +392,7 @@ func TestQueueSASPerOperationHTTP(t *testing.T) {
 		t.Fatalf("rap peek code=%d body=%s", code, raw)
 	}
 	assertQueueTexts(t, decodeQueueResponse(t, raw), "m2", "m3", "m4")
-	code, _, raw = doQueueRequest(t, http.MethodGet, base, "", sasSigner("rap"))
+	code, _, raw = doQueueRequest(t, http.MethodGet, base+"?numofmessages=1", "", sasSigner("rap"))
 	if code != http.StatusOK {
 		t.Fatalf("rap receive code=%d body=%s", code, raw)
 	}

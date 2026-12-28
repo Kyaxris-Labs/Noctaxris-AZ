@@ -95,8 +95,8 @@ func TestVaultAssignmentTargetAllowlist(t *testing.T) {
 	if rec := putAssignment(t, h, vaultPath(9), rootToken, body("allowed-user", authz.RoleReader)); rec.Code != http.StatusOK {
 		t.Fatalf("seed wrong role delete target status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if rec := putAssignment(t, h, vaultPath(10), token, body("allowed-user", authz.RoleKeyVaultSecretsUser)); rec.Code != http.StatusOK {
-		t.Fatalf("seed allowed delete target status=%d body=%s", rec.Code, rec.Body.String())
+	if rec := putAssignment(t, h, vaultPath(10), token, body("allowed-user", authz.RoleKeyVaultSecretsUser)); rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate assignment status=%d want 409 body=%s", rec.Code, rec.Body.String())
 	}
 	delPath := func(n int) string { return vaultPath(n) }
 	if rec := deleteAssignment(t, h, delPath(8), token); rec.Code != http.StatusForbidden {
@@ -105,10 +105,10 @@ func TestVaultAssignmentTargetAllowlist(t *testing.T) {
 	if rec := deleteAssignment(t, h, delPath(9), token); rec.Code != http.StatusForbidden {
 		t.Fatalf("wrong role delete status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if rec := deleteAssignment(t, h, delPath(10), token); rec.Code != http.StatusOK {
+	if rec := deleteAssignment(t, h, delPath(3), token); rec.Code != http.StatusOK {
 		t.Fatalf("allowed delete status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if rec := deleteAssignment(t, h, delPath(10), token); rec.Code != http.StatusNotFound {
+	if rec := deleteAssignment(t, h, delPath(3), token); rec.Code != http.StatusNotFound {
 		t.Fatalf("second allowed delete status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	if rec := deleteAssignment(t, h, delPath(11), token); rec.Code != http.StatusNotFound {
@@ -119,7 +119,7 @@ func TestVaultAssignmentTargetAllowlist(t *testing.T) {
 	if err := st.ReplaceRoleAssignmentAllowlist("writer-1", store.RoleAssignmentAllowlistKeyVault, []string{"allowed-user"}); err != nil {
 		t.Fatal(err)
 	}
-	allowedAnyRole := putAssignment(t, h, vaultPath(12), token, body("allowed-user", authz.RoleReader))
+	allowedAnyRole := putAssignment(t, h, vaultPath(12), token, body("allowed-user", authz.RoleContributor))
 	if allowedAnyRole.Code != http.StatusOK {
 		t.Fatalf("unrestricted role status=%d body=%s", allowedAnyRole.Code, allowedAnyRole.Body.String())
 	}
@@ -141,7 +141,7 @@ func TestVaultAssignmentTargetAllowlist(t *testing.T) {
 	if err := st.ClearRoleAssignmentAllowlist("writer-1", store.RoleAssignmentAllowlistKeyVault); err != nil {
 		t.Fatal(err)
 	}
-	cleared := putAssignment(t, h, vaultPath(15), token, body("other-user", authz.RoleReader))
+	cleared := putAssignment(t, h, vaultPath(15), token, body("other-user", authz.RoleContributor))
 	if cleared.Code != http.StatusOK {
 		t.Fatalf("cleared status=%d body=%s", cleared.Code, cleared.Body.String())
 	}

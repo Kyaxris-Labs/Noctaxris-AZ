@@ -40,6 +40,7 @@ func (s *Service) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/{resourceProvider}/{resourceType}/{resourceName}/providers/Microsoft.Authorization/roleAssignments/{roleAssignmentName}", s.deleteAtResource)
 	mux.HandleFunc("GET /subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/{resourceProvider}/{resourceType}/{resourceName}/providers/Microsoft.Authorization/roleAssignments", s.listAtResource)
 	s.mountBlobContainerRoleAssignments(mux)
+	s.mountEventHubsHubRoleAssignments(mux)
 }
 
 func (s *Service) principal(ctx context.Context) (authn.Principal, bool) {
@@ -183,6 +184,9 @@ func (s *Service) listRoleAssignments(w http.ResponseWriter, r *http.Request, sc
 	if _, ok := s.require(w, r, "Microsoft.Authorization/roleAssignments/read", scope); !ok {
 		return
 	}
+	if !s.requireScopeExists(w, scope) {
+		return
+	}
 	list, err := s.Store.ListRoleAssignmentsByScopePrefix(scope)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
@@ -218,6 +222,38 @@ func (s *Service) listRoleAssignments(w http.ResponseWriter, r *http.Request, sc
 		value = append(value, roleAssignmentJSON(a, name))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"value": value})
+}
+
+// requireScopeExists rejects role collection requests under a resource group
+// that does not exist instead of returning inherited assignments or roles.
+func (s *Service) requireScopeExists(w http.ResponseWriter, scope string) bool {
+	parts := strings.Split(strings.Trim(scope, "/"), "/")
+	if len(parts) < 4 || !strings.EqualFold(parts[0], "subscriptions") || !strings.EqualFold(parts[2], "resourceGroups") {
+		return true
+	}
+	subID, rgName := parts[1], parts[3]
+	if strings.TrimSpace(subID) == "" || strings.TrimSpace(rgName) == "" {
+		return true
+	}
+	_, _, _, subOK, err := s.Store.GetSubscription(subID)
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return false
+	}
+	if !subOK {
+		azerrors.WriteARM(w, http.StatusNotFound, "SubscriptionNotFound", "The subscription '"+subID+"' could not be found.")
+		return false
+	}
+	_, rgOK, err := s.Store.GetResourceGroup(subID, rgName)
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return false
+	}
+	if !rgOK {
+		azerrors.WriteARM(w, http.StatusNotFound, "ResourceGroupNotFound", "Resource group '"+rgName+"' could not be found.")
+		return false
+	}
+	return true
 }
 
 func validRoleAssignmentName(name string) bool {
@@ -267,6 +303,18 @@ func (s *Service) putRoleAssignment(w http.ResponseWriter, r *http.Request, scop
 	if principalType == "" {
 		principalType = "ServicePrincipal"
 	}
+	switch {
+	case strings.EqualFold(principalType, "User"):
+		principalType = "User"
+	case strings.EqualFold(principalType, "Group"):
+		principalType = "Group"
+	case strings.EqualFold(principalType, "ServicePrincipal"):
+		principalType = "ServicePrincipal"
+	default:
+		azerrors.WriteARM(w, http.StatusBadRequest, "InvalidPrincipalType",
+			"principalType must be User, Group, or ServicePrincipal.")
+		return
+	}
 	if kind, found, err := s.Store.LookupPrincipalKind(principalID); err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
@@ -283,6 +331,22 @@ func (s *Service) putRoleAssignment(w http.ResponseWriter, r *http.Request, scop
 		}
 		if restricted && !roleAssignmentAllowed(allowed, allowedRoles, principalID, roleDef) {
 			azerrors.WriteARM(w, http.StatusForbidden, "AuthorizationFailed", "role assignment target or role definition is not permitted")
+			return
+		}
+	}
+	existing, err := s.Store.ListRoleAssignmentsByScopePrefix(scope)
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	for _, a := range existing {
+		if strings.EqualFold(a.ID, id) {
+			continue
+		}
+		if strings.EqualFold(a.Scope, scope) &&
+			strings.EqualFold(a.PrincipalID, principalID) &&
+			strings.EqualFold(authz.RoleDefinitionIDName(a.RoleDefinitionID), authz.RoleDefinitionIDName(roleDef)) {
+			azerrors.WriteARM(w, http.StatusConflict, "RoleAssignmentExists", "The role assignment already exists.")
 			return
 		}
 	}

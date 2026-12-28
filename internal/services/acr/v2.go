@@ -601,10 +601,7 @@ func (h *Handler) oauth2Token(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		_ = r.ParseForm()
 	}
-	service := firstNonEmpty(r.URL.Query().Get("service"), formValue(r, "service"))
-	if service == "" {
-		service = requestService(r)
-	}
+	service := canonicalRequestedService(firstNonEmpty(r.URL.Query().Get("service"), formValue(r, "service")), r)
 	if !registryServiceAllowed(service, r) {
 		writeRegistryError(w, http.StatusBadRequest, "DENIED", "service must match the container registry")
 		return
@@ -671,10 +668,7 @@ func (h *Handler) oauth2Exchange(w http.ResponseWriter, r *http.Request) {
 		writeRegistryError(w, http.StatusUnauthorized, "UNAUTHORIZED", "access_token is required")
 		return
 	}
-	service := firstNonEmpty(r.Form.Get("service"), r.URL.Query().Get("service"))
-	if service == "" {
-		service = requestService(r)
-	}
+	service := canonicalRequestedService(firstNonEmpty(r.Form.Get("service"), r.URL.Query().Get("service")), r)
 	if !registryServiceAllowed(service, r) {
 		writeRegistryError(w, http.StatusBadRequest, "DENIED", "service must match the container registry")
 		return
@@ -863,22 +857,127 @@ func isACRAdminPrincipal(p authn.Principal) bool {
 	return strings.HasPrefix(p.ID, acrAdminPrincipalPrefix) && len(p.ID) > len(acrAdminPrincipalPrefix)
 }
 
+func recognizedRegistryServiceHost(raw string) bool {
+	host := normalizeService(raw)
+	if host == "" {
+		return false
+	}
+	if strings.Contains(host, "://") {
+		if parsed, err := url.Parse(host); err == nil {
+			host = parsed.Host
+		}
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = strings.Trim(h, "[]")
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = strings.Trim(host, "[]")
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return false
+	}
+	if net.ParseIP(host) != nil || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	for _, suffix := range []string{".azurecr.io", ".containerregistry.azure.net"} {
+		if strings.HasSuffix(host, suffix) && len(host) > len(suffix) {
+			return true
+		}
+	}
+	for _, suffix := range []string{".nip.io", ".sslip.io", ".xip.io"} {
+		if strings.HasSuffix(host, suffix) && registryNameFromHost(host) != "" {
+			return true
+		}
+	}
+	for _, suffix := range []string{".localtest.me", ".lvh.me"} {
+		if strings.HasSuffix(host, suffix) && len(host) > len(suffix) {
+			return true
+		}
+	}
+	return host == authn.AudienceACRService
+}
+
+func effectiveRequestHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if forwarded := firstHeaderValue(r.Header.Get("X-Forwarded-Host")); forwarded != "" {
+		return forwarded
+	}
+	return strings.TrimSpace(r.Host)
+}
+
+func firstHeaderValue(raw string) string {
+	if i := strings.IndexByte(raw, ','); i >= 0 {
+		raw = raw[:i]
+	}
+	return strings.TrimSpace(raw)
+}
+
+func isInternalRegistryLoopback(raw string) bool {
+	host := normalizeService(raw)
+	if host == "" {
+		return false
+	}
+	h, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return false
+	}
+	if port != "4599" {
+		return false
+	}
+	h = strings.Trim(h, "[]")
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+// requestService returns the canonical service name for the request origin.
+// Recognized registry hosts keep their host name; unknown dynamic hosts and
+// the internal loopback listener fall back to the ACR service name instead of
+// reflecting arbitrary Host headers into signed token claims.
+func requestService(r *http.Request) string {
+	host := effectiveRequestHost(r)
+	if host == "" || isInternalRegistryLoopback(host) || !recognizedRegistryServiceHost(host) {
+		return authn.AudienceACRService
+	}
+	return normalizeService(host)
+}
+
+func canonicalRequestedService(service string, r *http.Request) string {
+	svc := normalizeService(service)
+	if svc == "" {
+		return requestService(r)
+	}
+	host := normalizeService(effectiveRequestHost(r))
+	if host != "" && svc == host && (isInternalRegistryLoopback(host) || !recognizedRegistryServiceHost(host)) {
+		return requestService(r)
+	}
+	return svc
+}
+
 func registryServiceAllowed(service string, r *http.Request) bool {
 	svc := normalizeService(service)
 	if svc == "" {
+		return false
+	}
+	requestSvc := requestService(r)
+	if svc == requestSvc {
 		return true
 	}
-	if svc == authn.AudienceACRService || svc == normalizeService(authn.AudienceACR) {
+	if svc != authn.AudienceACRService && svc != normalizeService(authn.AudienceACR) && !recognizedRegistryServiceHost(svc) {
+		return false
+	}
+	host := effectiveRequestHost(r)
+	if host == "" || !recognizedRegistryServiceHost(host) || isInternalRegistryLoopback(host) {
+		return svc == requestSvc
+	}
+	hostSvc := normalizeService(host)
+	if svc == hostSvc {
 		return true
 	}
-	host := normalizeService(requestService(r))
-	if svc == host {
+	if svcName, hostName := registryNameFromHost(svc), registryNameFromHost(hostSvc); svcName != "" && hostName != "" && strings.EqualFold(svcName, hostName) {
 		return true
 	}
-	if svcName, hostName := registryNameFromHost(svc), registryNameFromHost(host); svcName != "" && hostName != "" && strings.EqualFold(svcName, hostName) {
-		return true
-	}
-	return false
+	return svc == authn.AudienceACRService || svc == normalizeService(authn.AudienceACR)
 }
 
 func registryServiceAllowedFor(service string, r *http.Request) bool {
@@ -898,17 +997,6 @@ func normalizeService(raw string) string {
 	raw = strings.TrimSuffix(raw, "/")
 	raw = strings.TrimSpace(raw)
 	return strings.ToLower(raw)
-}
-
-func requestService(r *http.Request) string {
-	if r == nil {
-		return acrServiceName
-	}
-	host := strings.TrimSpace(r.Host)
-	if host == "" {
-		host = "127.0.0.1:4599"
-	}
-	return strings.ToLower(host)
 }
 
 func servicesCompatible(tokenService, requestSvc string, r *http.Request) bool {
@@ -1206,10 +1294,7 @@ func (h *Handler) authorizeV2(w http.ResponseWriter, r *http.Request, repo strin
 			writeRegistryError(w, http.StatusForbidden, "DENIED", "access denied")
 			return false
 		}
-		authzRegistry := ""
-		if r != nil {
-			authzRegistry = registryNameFromHost(r.Host)
-		}
+		authzRegistry := registryNameFromHost(effectiveRequestHost(r))
 		if authzRegistry == "" {
 			writeRegistryError(w, http.StatusForbidden, "DENIED", "access denied")
 			return false
@@ -1404,8 +1489,8 @@ func (h *Handler) registryManifestKey(r *http.Request, name string) string {
 }
 
 func (h *Handler) resolveRegistryName(r *http.Request, repo string) string {
-	if r != nil {
-		if name := registryNameFromHost(r.Host); name != "" {
+	if host := effectiveRequestHost(r); host != "" {
+		if name := registryNameFromHost(host); name != "" {
 			return name
 		}
 	}
@@ -2064,7 +2149,11 @@ func validTag(tag string) bool {
 }
 
 func writeRegistryUnauthorized(w http.ResponseWriter, r *http.Request, scope string) {
-	host := requestService(r)
+	service := requestService(r)
+	realmHost := effectiveRequestHost(r)
+	if realmHost == "" || isInternalRegistryLoopback(realmHost) {
+		realmHost = authn.AudienceACRService
+	}
 	scheme := "https"
 	if r != nil && r.TLS == nil {
 		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
@@ -2073,8 +2162,8 @@ func writeRegistryUnauthorized(w http.ResponseWriter, r *http.Request, scope str
 			scheme = "http"
 		}
 	}
-	realm := scheme + "://" + host + "/oauth2/token"
-	wa := `Bearer realm="` + realm + `",service="` + host + `"`
+	realm := scheme + "://" + normalizeService(realmHost) + "/oauth2/token"
+	wa := `Bearer realm="` + realm + `",service="` + service + `"`
 	if scope != "" {
 		wa += `,scope="` + scope + `"`
 	}

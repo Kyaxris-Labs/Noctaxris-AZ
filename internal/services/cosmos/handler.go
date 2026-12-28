@@ -841,7 +841,16 @@ func partitionKeyValueString(v any) (string, bool) {
 }
 
 func (h *Handler) createOrUpsertDoc(w http.ResponseWriter, r *http.Request) {
-	if !h.authData(w, r, actionItemsWrite) {
+	ctype := strings.ToLower(r.Header.Get("Content-Type"))
+	isQueryPlan := strings.EqualFold(r.Header.Get("x-ms-cosmos-is-query-plan-request"), "true") ||
+		strings.EqualFold(r.Header.Get("x-ms-documentdb-isquery-plan-request"), "true")
+	isQuery := strings.Contains(ctype, "application/query+json") ||
+		strings.EqualFold(r.Header.Get("x-ms-documentdb-isquery"), "true")
+	action := actionItemsWrite
+	if isQueryPlan || isQuery {
+		action = actionItemsRead
+	}
+	if !h.authData(w, r, action) {
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
@@ -849,13 +858,11 @@ func (h *Handler) createOrUpsertDoc(w http.ResponseWriter, r *http.Request) {
 		cosmosError(w, http.StatusBadRequest, "BadRequest", err.Error())
 		return
 	}
-	ctype := strings.ToLower(r.Header.Get("Content-Type"))
-	if strings.EqualFold(r.Header.Get("x-ms-cosmos-is-query-plan-request"), "true") ||
-		strings.EqualFold(r.Header.Get("x-ms-documentdb-isquery-plan-request"), "true") {
+	if isQueryPlan {
 		h.handleQueryPlan(w, r, raw)
 		return
 	}
-	if strings.Contains(ctype, "application/query+json") || strings.EqualFold(r.Header.Get("x-ms-documentdb-isquery"), "true") {
+	if isQuery {
 		h.handleQuery(w, r, raw)
 		return
 	}
@@ -1040,10 +1047,36 @@ func (h *Handler) queryDocs(w http.ResponseWriter, r *http.Request) {
 	}
 	results, err := EvaluateCosmosQuery(rawDocs, q, nil)
 	if err != nil {
-		cosmosJSON(w, http.StatusOK, map[string]any{"Documents": []json.RawMessage{}, "_count": 0})
+		cosmosError(w, http.StatusBadRequest, "BadRequest", err.Error())
 		return
 	}
 	writeCosmosDocumentRaw(w, results)
+}
+
+func queryPartitionKey(r *http.Request) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	raw := strings.TrimSpace(r.Header.Get("x-ms-documentdb-partitionkey"))
+	if raw == "" {
+		return "", false
+	}
+	return parsePartitionKeyHeader(raw)
+}
+
+func filterCosmosDocsByPartitionKey(rawDocs []string, pkPath, pk string) []string {
+	out := make([]string, 0, len(rawDocs))
+	for _, raw := range rawDocs {
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			continue
+		}
+		val, ok := extractPathValue(doc, pkPath)
+		if ok && val == pk {
+			out = append(out, raw)
+		}
+	}
+	return out
 }
 
 func (h *Handler) handleQuery(w http.ResponseWriter, r *http.Request, raw []byte) {
@@ -1052,10 +1085,21 @@ func (h *Handler) handleQuery(w http.ResponseWriter, r *http.Request, raw []byte
 		Parameters []any  `json:"parameters"`
 	}
 	_ = json.Unmarshal(raw, &body)
-	rawDocs, err := h.Store.ListCosmosItems(r.PathValue("account"), r.PathValue("db"), r.PathValue("coll"))
+	account, db, coll := r.PathValue("account"), r.PathValue("db"), r.PathValue("coll")
+	rawDocs, err := h.Store.ListCosmosItems(account, db, coll)
 	if err != nil {
 		cosmosError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return
+	}
+	if pk, ok := queryPartitionKey(r); ok {
+		pkPath, found, err := h.Store.GetCosmosContainer(account, db, coll)
+		if err != nil {
+			cosmosError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+			return
+		}
+		if found {
+			rawDocs = filterCosmosDocsByPartitionKey(rawDocs, pkPath, pk)
+		}
 	}
 	if strings.TrimSpace(body.Query) == "" {
 		writeCosmosDocuments(w, rawDocs)
@@ -1063,7 +1107,7 @@ func (h *Handler) handleQuery(w http.ResponseWriter, r *http.Request, raw []byte
 	}
 	results, err := EvaluateCosmosQuery(rawDocs, body.Query, body.Parameters)
 	if err != nil {
-		cosmosJSON(w, http.StatusOK, map[string]any{"Documents": []json.RawMessage{}, "_count": 0})
+		cosmosError(w, http.StatusBadRequest, "BadRequest", err.Error())
 		return
 	}
 	writeCosmosDocumentRaw(w, results)
@@ -1127,21 +1171,43 @@ func (h *Handler) authData(w http.ResponseWriter, r *http.Request, action string
 			cosmosError(w, http.StatusUnauthorized, "Unauthorized", "Invalid API key")
 			return false
 		}
+		if action == actionItemsWrite &&
+			((keys.PrimaryReadOnly != "" && hdr == keys.PrimaryReadOnly) ||
+				(keys.SecondaryReadOnly != "" && hdr == keys.SecondaryReadOnly)) {
+			cosmosError(w, http.StatusForbidden, "Forbidden", "Read-only keys cannot perform write operations.")
+			return false
+		}
 		return true
 	}
 	if sig, ok := masterAuthorization(r); ok {
 		// Standard Cosmos master-key HMAC path (accepts primary, secondary, and read-only keys).
+		type keyCandidate struct {
+			value    string
+			readOnly bool
+		}
+		candidates := []keyCandidate{
+			{keys.Primary, false},
+			{keys.Secondary, false},
+			{keys.PrimaryReadOnly, true},
+			{keys.SecondaryReadOnly, true},
+		}
 		valid := false
+		matchedReadOnly := false
 		if exists {
-			for _, k := range allKeys {
-				if k != "" && verifyCosmosMasterAuth(account, k, sig, r) {
+			for _, k := range candidates {
+				if k.value != "" && verifyCosmosMasterAuth(account, k.value, sig, r) {
 					valid = true
+					matchedReadOnly = k.readOnly
 					break
 				}
 			}
 		}
 		if !valid {
 			cosmosError(w, http.StatusUnauthorized, "Unauthorized", "Invalid API key")
+			return false
+		}
+		if action == actionItemsWrite && matchedReadOnly {
+			cosmosError(w, http.StatusForbidden, "Forbidden", "Read-only keys cannot perform write operations.")
 			return false
 		}
 		return true

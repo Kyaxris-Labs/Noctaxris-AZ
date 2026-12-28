@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -189,20 +190,29 @@ func parseByteRange(header string, size int64) (start, end int64, ok, invalid bo
 
 func enqueueMessageText(r *http.Request, raw []byte) (string, error) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) > 0 && trimmed[0] == '<' {
+	if len(trimmed) == 0 {
+		return "", errors.New("message body is required")
+	}
+	if trimmed[0] == '<' {
 		var env struct {
 			XMLName     xml.Name `xml:"QueueMessage"`
 			MessageText string   `xml:"MessageText"`
 		}
 		if err := xml.Unmarshal(trimmed, &env); err != nil {
-			return "", err
+			return "", errors.New("message XML is not valid")
+		}
+		if strings.TrimSpace(env.MessageText) == "" {
+			return "", errors.New("MessageText is required")
 		}
 		return env.MessageText, nil
 	}
 	var envelope struct {
 		MessageText string `json:"MessageText"`
 	}
-	if json.Unmarshal(raw, &envelope) == nil && envelope.MessageText != "" {
+	if trimmed[0] == '{' {
+		if err := json.Unmarshal(trimmed, &envelope); err != nil || envelope.MessageText == "" {
+			return "", errors.New("MessageText is required")
+		}
 		return envelope.MessageText, nil
 	}
 	return strings.TrimSpace(string(raw)), nil

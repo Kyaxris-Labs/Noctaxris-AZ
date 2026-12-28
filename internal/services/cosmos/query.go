@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -377,6 +379,111 @@ func (c qNotCond) eval(doc map[string]any, params map[string]qParamValue) bool {
 	return !c.inner.eval(doc, params)
 }
 
+type qInCond struct {
+	lhs    qValueExpr
+	values []qValueExpr
+	negate bool
+}
+
+func (c qInCond) eval(doc map[string]any, params map[string]qParamValue) bool {
+	lv, ok := c.lhs.eval(doc, params)
+	if !ok {
+		return false
+	}
+	found := false
+	for _, rhs := range c.values {
+		if rv, ok := rhs.eval(doc, params); ok && qEqual(lv, rv) {
+			found = true
+			break
+		}
+	}
+	if c.negate {
+		return !found
+	}
+	return found
+}
+
+type qFuncCond struct {
+	name string
+	args []qValueExpr
+}
+
+func (c qFuncCond) eval(doc map[string]any, params map[string]qParamValue) bool {
+	vals := make([]any, len(c.args))
+	present := make([]bool, len(c.args))
+	for i, arg := range c.args {
+		vals[i], present[i] = arg.eval(doc, params)
+	}
+	switch c.name {
+	case "IS_DEFINED":
+		return len(vals) == 1 && present[0]
+	case "CONTAINS":
+		if len(vals) != 2 || !present[0] || !present[1] {
+			return false
+		}
+		a, aok := vals[0].(string)
+		b, bok := vals[1].(string)
+		return aok && bok && strings.Contains(a, b)
+	case "STARTSWITH":
+		if len(vals) != 2 || !present[0] || !present[1] {
+			return false
+		}
+		a, aok := vals[0].(string)
+		b, bok := vals[1].(string)
+		return aok && bok && strings.HasPrefix(a, b)
+	case "ENDSWITH":
+		if len(vals) != 2 || !present[0] || !present[1] {
+			return false
+		}
+		a, aok := vals[0].(string)
+		b, bok := vals[1].(string)
+		return aok && bok && strings.HasSuffix(a, b)
+	case "LIKE":
+		if len(vals) != 2 || !present[0] || !present[1] {
+			return false
+		}
+		a, aok := vals[0].(string)
+		pattern, bok := vals[1].(string)
+		if !aok || !bok {
+			return false
+		}
+		return likeMatch(a, pattern)
+	case "ARRAY_CONTAINS":
+		if len(vals) != 2 || !present[0] || !present[1] {
+			return false
+		}
+		arr, aok := vals[0].([]any)
+		if !aok {
+			return false
+		}
+		for _, item := range arr {
+			if qEqual(item, vals[1]) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func likeMatch(value, pattern string) bool {
+	var b strings.Builder
+	b.WriteString("(?s)^")
+	for i := 0; i < len(pattern); i++ {
+		switch pattern[i] {
+		case '%':
+			b.WriteString(".*")
+		case '_':
+			b.WriteString(".")
+		default:
+			b.WriteString(regexp.QuoteMeta(string(pattern[i])))
+		}
+	}
+	b.WriteString("$")
+	re, err := regexp.Compile(b.String())
+	return err == nil && re.MatchString(value)
+}
+
 type qValueBoolCond struct{ expr qValueExpr }
 
 func (c qValueBoolCond) eval(doc map[string]any, params map[string]qParamValue) bool {
@@ -463,10 +570,105 @@ func (p *qCondParser) parseNot() (qCondition, error) {
 	return p.parsePrimary()
 }
 
+func isQueryPredicateFunction(name string) bool {
+	switch name {
+	case "CONTAINS", "STARTSWITH", "ENDSWITH", "LIKE", "ARRAY_CONTAINS", "IS_DEFINED":
+		return true
+	}
+	return false
+}
+
+func (p *qCondParser) parseFunctionPredicate() (qCondition, error) {
+	name := tokenUpper(p.tokens[p.pos])
+	p.pos++ // function name
+	if p.pos >= len(p.tokens) || p.tokens[p.pos].text != "(" {
+		return nil, errors.New("invalid function call")
+	}
+	p.pos++ // '('
+	start := p.pos
+	depth := 1
+	for p.pos < len(p.tokens) && depth > 0 {
+		switch p.tokens[p.pos].text {
+		case "(":
+			depth++
+		case ")":
+			depth--
+		}
+		if depth == 0 {
+			break
+		}
+		p.pos++
+	}
+	if depth != 0 {
+		return nil, errors.New("unbalanced function call")
+	}
+	argTokens := p.tokens[start:p.pos]
+	p.pos++ // ')'
+	var args []qValueExpr
+	if len(argTokens) > 0 {
+		for _, item := range splitQueryList(argTokens) {
+			if len(item) == 0 {
+				return nil, errors.New("empty function argument")
+			}
+			expr, err := parseQueryValueExpr(item)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, expr)
+		}
+	}
+	return qFuncCond{name: name, args: args}, nil
+}
+
+func (p *qCondParser) parseInList() ([]qValueExpr, error) {
+	if p.pos >= len(p.tokens) || p.tokens[p.pos].text != "(" {
+		return nil, errors.New("expected '(' after IN")
+	}
+	p.pos++
+	start := p.pos
+	depth := 1
+	for p.pos < len(p.tokens) && depth > 0 {
+		switch p.tokens[p.pos].text {
+		case "(":
+			depth++
+		case ")":
+			depth--
+		}
+		if depth == 0 {
+			break
+		}
+		p.pos++
+	}
+	if depth != 0 {
+		return nil, errors.New("unbalanced IN list")
+	}
+	listTokens := p.tokens[start:p.pos]
+	p.pos++
+	if len(listTokens) == 0 {
+		return nil, errors.New("empty IN list")
+	}
+	var values []qValueExpr
+	for _, item := range splitQueryList(listTokens) {
+		if len(item) == 0 {
+			return nil, errors.New("empty IN value")
+		}
+		expr, err := parseQueryValueExpr(item)
+		if err != nil {
+			return nil, err
+		}
+		values = append(values, expr)
+	}
+	return values, nil
+}
+
 func (p *qCondParser) parsePrimary() (qCondition, error) {
 	t, ok := p.peek()
 	if !ok {
 		return nil, errors.New("missing condition")
+	}
+	if t.kind == "ident" && p.pos+1 < len(p.tokens) && p.tokens[p.pos+1].text == "(" &&
+		isQueryPredicateFunction(tokenUpper(t)) {
+		return p.parseFunctionPredicate()
 	}
 	if t.text == "(" {
 		// Could be a grouped condition; parse until matching ')'.
@@ -514,7 +716,11 @@ func (p *qCondParser) parsePrimary() (qCondition, error) {
 			if tok.kind == "op" {
 				break
 			}
-			if tokenUpper(tok) == "IS" {
+			if tokenUpper(tok) == "IS" || tokenUpper(tok) == "IN" {
+				break
+			}
+			if tokenUpper(tok) == "NOT" && p.pos+1 < len(p.tokens) &&
+				tokenUpper(p.tokens[p.pos+1]) == "IN" {
 				break
 			}
 			if tok.text == ")" {
@@ -530,6 +736,23 @@ func (p *qCondParser) parsePrimary() (qCondition, error) {
 	lhs, err := parseQueryValueExpr(lhsTokens)
 	if err != nil {
 		return nil, err
+	}
+	if p.matchKeyword("IN") {
+		values, err := p.parseInList()
+		if err != nil {
+			return nil, err
+		}
+		return qInCond{lhs: lhs, values: values}, nil
+	}
+	if p.matchKeyword("NOT") {
+		if !p.matchKeyword("IN") {
+			return nil, errors.New("expected IN after NOT")
+		}
+		values, err := p.parseInList()
+		if err != nil {
+			return nil, err
+		}
+		return qInCond{lhs: lhs, values: values, negate: true}, nil
 	}
 	if p.matchKeyword("IS") {
 		negate := p.matchKeyword("NOT")
@@ -591,6 +814,11 @@ type qProjection struct {
 	alias string
 }
 
+type qOrderSpec struct {
+	expr qValueExpr
+	desc bool
+}
+
 type cosmosParsedQuery struct {
 	valueMode    bool
 	selectAll    bool
@@ -600,6 +828,9 @@ type cosmosParsedQuery struct {
 	countAll     bool
 	aggregateAs  string
 	filter       qCondition
+	top          int
+	distinct     bool
+	orderBy      []qOrderSpec
 }
 
 func parseCosmosQuery(query string) (*cosmosParsedQuery, error) {
@@ -613,12 +844,28 @@ func parseCosmosQuery(query string) (*cosmosParsedQuery, error) {
 	if tokenUpper(tokens[0]) != "SELECT" {
 		return nil, errors.New("query must start with SELECT")
 	}
-	out := &cosmosParsedQuery{}
+	out := &cosmosParsedQuery{top: -1}
 	i := 1
-	if i < len(tokens) && tokenUpper(tokens[i]) == "VALUE" {
-		out.valueMode = true
-		i++
+	for i < len(tokens) {
+		switch tokenUpper(tokens[i]) {
+		case "VALUE":
+			out.valueMode = true
+			i++
+		case "DISTINCT":
+			out.distinct = true
+			i++
+		case "TOP":
+			i++
+			if i >= len(tokens) || tokens[i].kind != "number" || tokens[i].num < 0 {
+				return nil, errors.New("TOP requires a non-negative integer")
+			}
+			out.top = int(tokens[i].num)
+			i++
+		default:
+			goto modifiersDone
+		}
 	}
+modifiersDone:
 	fromIdx := -1
 	depth := 0
 	for j := i; j < len(tokens); j++ {
@@ -747,6 +994,41 @@ func parseCosmosQuery(query string) (*cosmosParsedQuery, error) {
 		}
 		out.filter = filter
 	}
+	for j < len(tokens) {
+		switch tokenUpper(tokens[j]) {
+		case "ORDER":
+			j++
+			if j >= len(tokens) || tokenUpper(tokens[j]) != "BY" {
+				return nil, errors.New("expected BY after ORDER")
+			}
+			j++
+			for _, item := range splitQueryList(tokens[j:]) {
+				if len(item) == 0 {
+					return nil, errors.New("empty ORDER BY expression")
+				}
+				desc := false
+				if last := tokenUpper(item[len(item)-1]); last == "DESC" {
+					desc = true
+					item = item[:len(item)-1]
+				} else if last == "ASC" {
+					item = item[:len(item)-1]
+				}
+				if len(item) == 0 {
+					return nil, errors.New("missing ORDER BY expression")
+				}
+				expr, err := parseQueryValueExpr(item)
+				if err != nil {
+					return nil, err
+				}
+				out.orderBy = append(out.orderBy, qOrderSpec{expr: expr, desc: desc})
+			}
+			j = len(tokens)
+		case "GROUP":
+			return nil, errors.New("GROUP BY is not supported")
+		default:
+			return nil, errors.New("unsupported query clause")
+		}
+	}
 	return out, nil
 }
 
@@ -834,7 +1116,51 @@ func EvaluateCosmosQuery(rawDocs []string, query string, rawParams []any) ([]jso
 		docs = append(docs, doc)
 		rawByIndex = append(rawByIndex, raw)
 	}
+	if len(parsed.orderBy) > 0 && len(docs) > 1 {
+		order := make([]int, len(docs))
+		for i := range order {
+			order[i] = i
+		}
+		sort.SliceStable(order, func(x, y int) bool {
+			ia, ib := order[x], order[y]
+			for _, spec := range parsed.orderBy {
+				av, aok := spec.expr.eval(docs[ia], params)
+				bv, bok := spec.expr.eval(docs[ib], params)
+				if !aok || !bok {
+					if aok == bok {
+						continue
+					}
+					if spec.desc {
+						return !aok
+					}
+					return aok
+				}
+				cmp, ok := qOrderCompare(av, bv)
+				if !ok || cmp == 0 {
+					continue
+				}
+				if spec.desc {
+					return cmp > 0
+				}
+				return cmp < 0
+			}
+			return false
+		})
+		sortedDocs := make([]map[string]any, len(docs))
+		sortedRaw := make([]string, len(rawByIndex))
+		for i, idx := range order {
+			sortedDocs[i] = docs[idx]
+			sortedRaw[i] = rawByIndex[idx]
+		}
+		docs = sortedDocs
+		rawByIndex = sortedRaw
+	}
 	if parsed.aggregateOp != "" {
+		if parsed.top == 0 {
+			return []json.RawMessage{}, nil
+		}
+		// A single aggregate row is returned when TOP is absent (top == -1)
+		// or positive.
 		var agg any
 		switch parsed.aggregateOp {
 		case "COUNT":
@@ -917,37 +1243,71 @@ func EvaluateCosmosQuery(rawDocs []string, query string, rawParams []any) ([]jso
 		}
 		return []json.RawMessage{b}, nil
 	}
+	if parsed.top == 0 {
+		return []json.RawMessage{}, nil
+	}
 	out := make([]json.RawMessage, 0, len(docs))
+	limit := parsed.top
 	if parsed.selectAll {
+		seen := map[string]struct{}{}
 		for _, raw := range rawByIndex {
+			if parsed.distinct {
+				key := raw
+				var decoded any
+				if json.Unmarshal([]byte(raw), &decoded) == nil {
+					if canonical, err := json.Marshal(decoded); err == nil {
+						key = string(canonical)
+					}
+				}
+				if _, ok := seen[key]; ok {
+					continue
+				}
+				seen[key] = struct{}{}
+			}
 			out = append(out, json.RawMessage(raw))
+			if limit > 0 && len(out) >= limit {
+				break
+			}
 		}
 		return out, nil
 	}
+	seen := map[string]struct{}{}
 	for _, doc := range docs {
-		proj := map[string]any{}
-		for _, p := range parsed.projections {
-			if v, ok := p.expr.eval(doc, params); ok {
-				proj[p.alias] = v
-			}
-		}
+		var b []byte
 		if parsed.valueMode && len(parsed.projections) == 1 {
 			v, ok := parsed.projections[0].expr.eval(doc, params)
 			if !ok {
 				continue
 			}
-			b, err := json.Marshal(v)
+			var err error
+			b, err = json.Marshal(v)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, b)
-			continue
+		} else {
+			proj := map[string]any{}
+			for _, p := range parsed.projections {
+				if v, ok := p.expr.eval(doc, params); ok {
+					proj[p.alias] = v
+				}
+			}
+			var err error
+			b, err = json.Marshal(proj)
+			if err != nil {
+				return nil, err
+			}
 		}
-		b, err := json.Marshal(proj)
-		if err != nil {
-			return nil, err
+		if parsed.distinct {
+			key := string(b)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
 		}
 		out = append(out, b)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
 	}
 	return out, nil
 }

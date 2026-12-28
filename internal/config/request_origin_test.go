@@ -64,6 +64,16 @@ func TestRequestOriginUsesValidForwardedHeaders(t *testing.T) {
 	if got := OriginFromRequest(req); got != "http://127.0.0.1:4599" {
 		t.Fatalf("invalid forwarded proto origin=%q", got)
 	}
+	req.Header.Set("X-Forwarded-Host", "203.0.113.10:32803")
+	req.Header.Set("X-Forwarded-Proto", "http")
+	req.Header.Set("X-Forwarded-Prefix", "/proxy/4599/")
+	if got := OriginFromRequest(req); got != "http://203.0.113.10:32803/proxy/4599" {
+		t.Fatalf("forwarded prefix origin=%q", got)
+	}
+	req.Header.Set("X-Forwarded-Prefix", "/../bad")
+	if got := OriginFromRequest(req); got != "http://203.0.113.10:32803" {
+		t.Fatalf("invalid prefix origin=%q", got)
+	}
 }
 
 func TestRewriteLoopbackOrigin(t *testing.T) {

@@ -119,7 +119,68 @@ func (h *Handler) resolveHostVault(r *http.Request) (string, bool) {
 	if len(names) == 1 {
 		return names[0], true
 	}
+	// A host-root ID (the Azure and SDK-compatible shape) has no vault
+	// segment. When a deployment holds several vaults, resolve the vault from
+	// the named object when its name is unique across vaults.
+	if name, table := hostRootObjectName(r); name != "" {
+		candidates := h.vaultsContainingObject(table, name)
+		if len(candidates) == 1 {
+			return candidates[0], true
+		}
+	}
 	return "", false
+}
+
+func hostRootObjectName(r *http.Request) (string, string) {
+	if r == nil || r.URL == nil {
+		return "", ""
+	}
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) < 2 {
+		return "", ""
+	}
+	name := strings.TrimSpace(parts[1])
+	if name == "" {
+		return "", ""
+	}
+	switch parts[0] {
+	case "secrets":
+		return name, "keyvault_secrets"
+	case "deletedsecrets":
+		return name, "keyvault_deleted_secrets"
+	case "keys":
+		return name, "keyvault_keys"
+	case "certificates":
+		return name, "keyvault_certificates"
+	default:
+		return "", ""
+	}
+}
+
+func (h *Handler) vaultsContainingObject(table, name string) []string {
+	if h == nil || h.Store == nil {
+		return nil
+	}
+	query := ""
+	switch table {
+	case "keyvault_secrets", "keyvault_deleted_secrets", "keyvault_keys", "keyvault_certificates":
+		query = `SELECT DISTINCT vault FROM ` + table + ` WHERE name = ? ORDER BY vault`
+	default:
+		return nil
+	}
+	rows, err := h.Store.DB().Query(query, name)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var vault string
+		if err := rows.Scan(&vault); err == nil && strings.TrimSpace(vault) != "" {
+			out = append(out, vault)
+		}
+	}
+	return out
 }
 
 func dataPlaneAPIVersionValues(r *http.Request) ([]string, bool) {
@@ -1146,29 +1207,14 @@ func requestBasePath(r *http.Request, vault string) string {
 	if r == nil {
 		return ""
 	}
-	origin := requestOrigin(r)
-	pathStyle := r.URL != nil && strings.HasPrefix(r.URL.Path, "/keyvault/")
-	if pathStyle {
-		vault = strings.TrimSpace(vault)
-		if vault == "" && r.URL != nil {
-			rest := strings.TrimPrefix(r.URL.Path, "/keyvault/")
-			if i := strings.IndexByte(rest, '/'); i > 0 {
-				vault = rest[:i]
-			}
-		}
-		if vault != "" {
-			if origin == "" {
-				return "/keyvault/" + vault
-			}
-			return origin + "/keyvault/" + vault
-		}
+	if origin := requestOrigin(r); origin != "" {
+		return origin
 	}
-	return origin
+	return ""
 }
 
-// dataPlanePagingBase keeps the explicit /keyvault/{vault} prefix when the
-// client entered through the path-style route so SDK continuation links stay
-// scoped to the same vault.
+// dataPlanePagingBase returns the host-root data-plane base expected by Azure
+// SDK ID parsers. Root routes resolve the vault from the named object.
 func (h *Handler) dataPlanePagingBase(r *http.Request, vault string) string {
 	return requestBasePath(r, vault)
 }

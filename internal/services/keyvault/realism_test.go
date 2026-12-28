@@ -93,9 +93,10 @@ func TestKeyVaultPathStyleAndForwardedIDs(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("put secret status=%d body=%v", code, secret)
 	}
-	wantSecretPrefix := srv.URL + "/keyvault/kv1/secrets/s1/"
-	if id, _ := secret["id"].(string); !strings.HasPrefix(id, wantSecretPrefix) {
-		t.Fatalf("path-style secret id=%q want prefix %q", id, wantSecretPrefix)
+	wantSecretPrefix := srv.URL + "/secrets/s1/"
+	secretID, _ := secret["id"].(string)
+	if !strings.HasPrefix(secretID, wantSecretPrefix) || strings.Contains(secretID, "/keyvault/") {
+		t.Fatalf("host-root secret id=%q want prefix %q", secretID, wantSecretPrefix)
 	}
 
 	code, key := do(http.MethodPut, "/keyvault/kv1/keys/k1?api-version=7.4", `{}`, nil)
@@ -103,8 +104,8 @@ func TestKeyVaultPathStyleAndForwardedIDs(t *testing.T) {
 		t.Fatalf("put key status=%d body=%v", code, key)
 	}
 	keyObj, _ := key["key"].(map[string]any)
-	if kid, _ := keyObj["kid"].(string); !strings.HasPrefix(kid, srv.URL+"/keyvault/kv1/keys/k1/") {
-		t.Fatalf("path-style kid=%q", kid)
+	if kid, _ := keyObj["kid"].(string); !strings.HasPrefix(kid, srv.URL+"/keys/k1/") || strings.Contains(kid, "/keyvault/") {
+		t.Fatalf("host-root kid=%q", kid)
 	}
 
 	code, cert := do(http.MethodPut, "/keyvault/kv1/certificates/c1?api-version=7.4",
@@ -114,8 +115,8 @@ func TestKeyVaultPathStyleAndForwardedIDs(t *testing.T) {
 	}
 	for _, field := range []string{"id", "kid", "sid"} {
 		val, _ := cert[field].(string)
-		if !strings.HasPrefix(val, srv.URL+"/keyvault/kv1/") {
-			t.Fatalf("path-style cert %s=%q", field, val)
+		if !strings.HasPrefix(val, srv.URL+"/") || strings.Contains(val, "/keyvault/") {
+			t.Fatalf("host-root cert %s=%q", field, val)
 		}
 	}
 
@@ -140,10 +141,11 @@ func TestKeyVaultPathStyleAndForwardedIDs(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("forwarded get status=%d body=%v", code, fwdSecret)
 	}
-	if id, _ := fwdSecret["id"].(string); !strings.HasPrefix(id, "https://vault.example.test:8443/keyvault/kv1/secrets/s1/") {
+	if id, _ := fwdSecret["id"].(string); !strings.HasPrefix(id, "https://vault.example.test:8443/secrets/s1/") || strings.Contains(id, "/keyvault/") {
 		t.Fatalf("forwarded secret id=%q", id)
 	}
-	// Host-root route keeps the host-root id shape with forwarded headers.
+	// Host-root route keeps the host-root id shape with forwarded headers and
+	// the returned path is dereferenceable.
 	code, fwdRoot := do(http.MethodGet, "/secrets/s1?api-version=7.4", "", fwd)
 	if code != http.StatusOK {
 		t.Fatalf("forwarded root get status=%d body=%v", code, fwdRoot)
@@ -235,6 +237,56 @@ func TestKeyVaultWrongAudienceErrorMessageAndPrecedence(t *testing.T) {
 		if !strings.Contains(wa, `resource="https://vault.azure.net"`) || strings.Contains(wa, "4599") {
 			t.Fatalf("%s challenge=%q", tc.name, wa)
 		}
+	}
+}
+
+func TestKeyVaultHostRootIDDereferencesAcrossMultipleVaults(t *testing.T) {
+	st := openStore(t)
+	defer st.Close()
+	if err := st.EnsureRoot(config.DefaultTenantID, config.DefaultSubscriptionID, "root"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"kv1", "kv2"} {
+		if err := st.UpsertKeyVault("sub", "rg", name, "eastus"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	es := &entra.Service{Store: st, TenantID: config.DefaultTenantID, PublicBase: "http://127.0.0.1:4599"}
+	h := &keyvault.Handler{
+		Store: st,
+		Auth:  &authn.Authenticator{RootClientID: "root", RootAccessToken: "root-token", Tokens: st, JWT: es},
+		Authz: &authz.Evaluator{Assignments: st},
+	}
+	mux := http.NewServeMux()
+	h.Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	put, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv2/secrets/unique?api-version=7.4", strings.NewReader(`{"value":"v"}`))
+	put.Header.Set("Authorization", "Bearer root-token")
+	put.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(put)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&created)
+	res.Body.Close()
+	id, _ := created["id"].(string)
+	if !strings.HasPrefix(id, srv.URL+"/secrets/unique/") {
+		t.Fatalf("id=%q want host-root id", id)
+	}
+	getReq, _ := http.NewRequest(http.MethodGet, id+"?api-version=7.4", nil)
+	getReq.Header.Set("Authorization", "Bearer root-token")
+	getRes, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fetched map[string]any
+	_ = json.NewDecoder(getRes.Body).Decode(&fetched)
+	getRes.Body.Close()
+	if getRes.StatusCode != http.StatusOK || fetched["value"] != "v" {
+		t.Fatalf("dereference id status=%d body=%v", getRes.StatusCode, fetched)
 	}
 }
 

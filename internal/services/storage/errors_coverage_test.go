@@ -66,11 +66,11 @@ func TestStorageQueueDequeueAuthAndARMErrors(t *testing.T) {
 		t.Fatalf("body=%s", body)
 	}
 
-	empty, _ := http.NewRequest(http.MethodGet, srv.URL+"/queue/acctq/q1", nil)
+	empty, _ := http.NewRequest(http.MethodGet, srv.URL+"/queue/acctq/q1/messages", nil)
 	signSharedKey(empty, "acctq", key)
 	er, _ := http.DefaultClient.Do(empty)
 	er.Body.Close()
-	if er.StatusCode != http.StatusNoContent {
+	if er.StatusCode != http.StatusOK {
 		t.Fatalf("empty dequeue %d", er.StatusCode)
 	}
 

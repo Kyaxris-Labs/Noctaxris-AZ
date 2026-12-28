@@ -16,6 +16,7 @@ func (s *Service) mountGraph(mux *http.ServeMux) {
 	for _, p := range []string{"/v1.0", "/beta"} {
 		mux.HandleFunc("GET "+p+"/organization", s.handleGraphOrganization)
 		mux.HandleFunc("GET "+p+"/me", s.handleGraphMe)
+		mux.HandleFunc("GET "+p+"/me/{rest...}", s.handleGraphMeSubpath)
 		mux.HandleFunc("GET "+p+"/directoryObjects", s.handleGraphDirectoryObjects)
 		mux.HandleFunc("GET "+p+"/directoryObjects/{id}", s.handleGraphDirectoryObject)
 		mux.HandleFunc("GET "+p+"/users", s.handleGraphUsers)
@@ -64,6 +65,7 @@ func (s *Service) mountGraph(mux *http.ServeMux) {
 		mux.HandleFunc("GET "+p+"/roleManagement/directory/roleAssignments", s.handleGraphRoleAssignments)
 		mux.HandleFunc("GET "+p+"/roleManagement/directory/roleEligibilityScheduleInstances", s.handleGraphEmptyList)
 		mux.HandleFunc("GET "+p+"/policies/roleManagementPolicyAssignments", s.handleGraphEmptyList)
+		mux.HandleFunc("GET "+p+"/subscribedSkus", s.handleGraphEmptyList)
 		mux.HandleFunc("GET "+p+"/identity/conditionalAccess/policies", s.handleGraphCAPolicies)
 		mux.HandleFunc("POST "+p+"/identity/conditionalAccess/policies", s.handleCreateCAPolicy)
 		mux.HandleFunc("POST "+p+"/directoryObjects/getByIds", s.handleDirectoryObjectsGetByIDs)
@@ -920,7 +922,7 @@ func (s *Service) handleAppRoleAssignedTo(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Service) handleGraphDevices(w http.ResponseWriter, r *http.Request) {
-	if !s.requireGraph(w, r) {
+	if !s.requireGraphDirectoryRead(w, r) {
 		return
 	}
 	list, err := s.Store.ListDevices(s.appTenant())
@@ -936,7 +938,7 @@ func (s *Service) handleGraphDevices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleGraphDevice(w http.ResponseWriter, r *http.Request) {
-	if !s.requireGraph(w, r) {
+	if !s.requireGraphDirectoryRead(w, r) {
 		return
 	}
 	d, ok, err := s.Store.GetDevice(r.PathValue("id"))

@@ -46,11 +46,11 @@ func TestStorageQueueDequeueAndAuthErrors(t *testing.T) {
 	qr, _ := http.DefaultClient.Do(pq)
 	qr.Body.Close()
 
-	empty, _ := http.NewRequest(http.MethodGet, srv.URL+"/queue/acctq/jobs", nil)
+	empty, _ := http.NewRequest(http.MethodGet, srv.URL+"/queue/acctq/jobs/messages", nil)
 	signSharedKey(empty, "acctq", key)
 	er, _ := http.DefaultClient.Do(empty)
 	er.Body.Close()
-	if er.StatusCode != http.StatusNoContent {
+	if er.StatusCode != http.StatusOK {
 		t.Fatalf("empty dequeue %d", er.StatusCode)
 	}
 

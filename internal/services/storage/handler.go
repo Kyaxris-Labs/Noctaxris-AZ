@@ -48,6 +48,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /queue/{account}/{queue}", wrap(h.getQueueMessage))
 	mux.HandleFunc("POST /queue/{account}/{queue}/messages", wrap(h.postQueueMessage))
 	mux.HandleFunc("GET /queue/{account}/{queue}/messages", wrap(h.getQueueMessage))
+	mux.HandleFunc("PUT /queue/{account}/{queue}/messages/{messageId}", wrap(h.updateQueueMessage))
+	mux.HandleFunc("DELETE /queue/{account}/{queue}/messages/{messageId}", wrap(h.deleteQueueMessage))
 }
 
 func (h *Handler) putAccount(w http.ResponseWriter, r *http.Request) {
@@ -527,11 +529,20 @@ func (h *Handler) getQueueMessage(w http.ResponseWriter, r *http.Request) {
 	if !h.authorizeDataPlane(w, r, account) {
 		return
 	}
+	isMessagesPath := strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/messages")
+	if r.Method == http.MethodHead && isMessagesPath {
+		w.Header().Set("Allow", "GET, POST")
+		storageError(w, r, http.StatusMethodNotAllowed, "UnsupportedHttpVerb", "The resource doesn't support the specified HTTP verb.")
+		return
+	}
 	q := r.URL.Query()
 	comp := strings.ToLower(strings.TrimSpace(q.Get("comp")))
 	restype := strings.ToLower(strings.TrimSpace(q.Get("restype")))
-	standard := standardStorageClient(r) || strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/messages")
-	if comp == "metadata" || (restype == "queue" && !strings.EqualFold(strings.TrimSpace(q.Get("peekonly")), "true")) {
+	standard := standardStorageClient(r) || isMessagesPath
+	peek := strings.EqualFold(strings.TrimSpace(q.Get("peekonly")), "true") || comp == "peek"
+	hasMessageQuery := strings.TrimSpace(q.Get("numofmessages")) != "" || strings.TrimSpace(q.Get("visibilitytimeout")) != ""
+	metadataRequest := comp == "metadata" || (restype == "queue" && !peek) || (!isMessagesPath && !peek && !hasMessageQuery)
+	if metadataRequest {
 		count, err := h.Store.CountVisibleQueueMessages(account, queue)
 		if err != nil {
 			storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
@@ -553,7 +564,6 @@ func (h *Handler) getQueueMessage(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	peek := strings.EqualFold(strings.TrimSpace(q.Get("peekonly")), "true") || comp == "peek"
 	if peek {
 		limit, ok := parseNumOfMessages(q.Get("numofmessages"))
 		if !ok {
@@ -581,7 +591,7 @@ func (h *Handler) getQueueMessage(w http.ResponseWriter, r *http.Request) {
 		storageError(w, r, http.StatusBadRequest, "InvalidInput", "invalid numofmessages")
 		return
 	}
-	vis := 0
+	vis := 30
 	if v := q.Get("visibilitytimeout"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 {
@@ -604,6 +614,106 @@ func (h *Handler) getQueueMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeQueueMessagesJSON(w, http.StatusOK, msgs)
+}
+
+func (h *Handler) updateQueueMessage(w http.ResponseWriter, r *http.Request) {
+	account := r.PathValue("account")
+	queue := r.PathValue("queue")
+	if !h.authorizeDataPlane(w, r, account) {
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("messageId")), 10, 64)
+	if err != nil || id <= 0 {
+		storageError(w, r, http.StatusBadRequest, "InvalidInput", "invalid message id")
+		return
+	}
+	receipt := strings.TrimSpace(r.URL.Query().Get("popreceipt"))
+	if receipt == "" {
+		storageError(w, r, http.StatusBadRequest, "InvalidQueryParameterValue", "popreceipt is required")
+		return
+	}
+	visRaw := strings.TrimSpace(r.URL.Query().Get("visibilitytimeout"))
+	if visRaw == "" {
+		storageError(w, r, http.StatusBadRequest, "InvalidQueryParameterValue", "visibilitytimeout is required")
+		return
+	}
+	vis, err := strconv.Atoi(visRaw)
+	if err != nil || vis < 0 || vis > 604800 {
+		storageError(w, r, http.StatusBadRequest, "InvalidInput", "invalid visibilitytimeout")
+		return
+	}
+	existing, found, err := h.Store.GetQueueMessage(account, queue, id)
+	if err != nil {
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	if !found {
+		storageError(w, r, http.StatusNotFound, "MessageNotFound", "The specified message does not exist.")
+		return
+	}
+	if receipt != queuePopReceipt(existing) {
+		storageError(w, r, http.StatusBadRequest, "PopReceiptMismatch", "The specified pop receipt did not match the pop receipt for the message.")
+		return
+	}
+	body, err := readBoundedBody(r, 1<<20)
+	if err != nil {
+		storageError(w, r, http.StatusBadRequest, "InvalidInput", err.Error())
+		return
+	}
+	text, err := enqueueMessageText(r, body)
+	if err != nil {
+		storageError(w, r, http.StatusBadRequest, "InvalidXml", err.Error())
+		return
+	}
+	ok, err := h.Store.UpdateQueueMessage(account, queue, id, text, vis)
+	if err != nil {
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	if !ok {
+		storageError(w, r, http.StatusNotFound, "MessageNotFound", "The specified message does not exist.")
+		return
+	}
+	visible := time.Now().UTC().Add(time.Duration(vis) * time.Second)
+	w.Header().Set("x-ms-popreceipt", receipt)
+	w.Header().Set("x-ms-time-next-visible", visible.Format(http.TimeFormat))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) deleteQueueMessage(w http.ResponseWriter, r *http.Request) {
+	account := r.PathValue("account")
+	queue := r.PathValue("queue")
+	if !h.authorizeDataPlane(w, r, account) {
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("messageId")), 10, 64)
+	if err != nil || id <= 0 {
+		storageError(w, r, http.StatusBadRequest, "InvalidInput", "invalid message id")
+		return
+	}
+	receipt := strings.TrimSpace(r.URL.Query().Get("popreceipt"))
+	if receipt == "" {
+		storageError(w, r, http.StatusBadRequest, "InvalidQueryParameterValue", "popreceipt is required")
+		return
+	}
+	existing, found, err := h.Store.GetQueueMessage(account, queue, id)
+	if err != nil {
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	if !found {
+		storageError(w, r, http.StatusNotFound, "MessageNotFound", "The specified message does not exist.")
+		return
+	}
+	if receipt != queuePopReceipt(existing) {
+		storageError(w, r, http.StatusBadRequest, "PopReceiptMismatch", "The specified pop receipt did not match the pop receipt for the message.")
+		return
+	}
+	if _, err := h.Store.DeleteQueueMessage(account, queue, id); err != nil {
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func writeQueueMessagesJSON(w http.ResponseWriter, code int, msgs []store.QueueMessage) {

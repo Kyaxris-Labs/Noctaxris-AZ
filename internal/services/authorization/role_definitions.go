@@ -30,10 +30,14 @@ func (s *Service) listRoleDefinitionsAtSubscription(w http.ResponseWriter, r *ht
 		return
 	}
 	sub := r.PathValue("subscriptionId")
-	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/read", "/subscriptions/"+sub); !ok {
+	scope := "/subscriptions/" + sub
+	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/read", scope); !ok {
 		return
 	}
-	s.writeRoleDefinitionList(w, "/subscriptions/"+sub, r.URL.Query().Get("$filter"))
+	if !s.requireScopeExists(w, scope) {
+		return
+	}
+	s.writeRoleDefinitionList(w, scope, r.URL.Query().Get("$filter"))
 }
 
 func (s *Service) getRoleDefinitionAtSubscription(w http.ResponseWriter, r *http.Request) {
@@ -60,6 +64,9 @@ func (s *Service) listRoleDefinitionsAtResourceGroup(w http.ResponseWriter, r *h
 	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/read", scope); !ok {
 		return
 	}
+	if !s.requireScopeExists(w, scope) {
+		return
+	}
 	s.writeRoleDefinitionList(w, scope, r.URL.Query().Get("$filter"))
 }
 
@@ -69,6 +76,9 @@ func (s *Service) getRoleDefinitionAtResourceGroup(w http.ResponseWriter, r *htt
 	}
 	scope := resourceGroupScope(r)
 	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/read", scope); !ok {
+		return
+	}
+	if !s.requireScopeExists(w, scope) {
 		return
 	}
 	s.writeRoleDefinition(w, scope, strings.TrimSpace(r.PathValue("roleDefinitionId")))
@@ -82,6 +92,9 @@ func (s *Service) listRoleDefinitionsAtResource(w http.ResponseWriter, r *http.R
 	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/read", scope); !ok {
 		return
 	}
+	if !s.requireScopeExists(w, scope) {
+		return
+	}
 	s.writeRoleDefinitionList(w, scope, r.URL.Query().Get("$filter"))
 }
 
@@ -91,6 +104,9 @@ func (s *Service) getRoleDefinitionAtResource(w http.ResponseWriter, r *http.Req
 	}
 	scope := resourceScope(r)
 	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/read", scope); !ok {
+		return
+	}
+	if !s.requireScopeExists(w, scope) {
 		return
 	}
 	s.writeRoleDefinition(w, scope, strings.TrimSpace(r.PathValue("roleDefinitionId")))
@@ -218,7 +234,8 @@ func (s *Service) putRoleDefinition(w http.ResponseWriter, r *http.Request, scop
 	if !requireAPIVersion(w, r) {
 		return
 	}
-	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/write", authScope); !ok {
+	p, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/write", authScope)
+	if !ok {
 		return
 	}
 	name := roleDefinitionDisplayName(rawName)
@@ -258,12 +275,43 @@ func (s *Service) putRoleDefinition(w http.ResponseWriter, r *http.Request, scop
 		azerrors.BadRequest(w, "properties.type must be CustomRole")
 		return
 	}
+	for _, builtIn := range authz.BuiltInRoles() {
+		if strings.EqualFold(authz.RoleDefinitionIDName(builtIn.Name), name) {
+			azerrors.WriteARM(w, http.StatusConflict, "RoleDefinitionAlreadyExists",
+				"A built-in role definition already uses that ID.")
+			return
+		}
+	}
 	scopes := normalizeStrings(props.AssignableScopes)
 	if len(scopes) == 0 {
 		if strings.HasPrefix(scopePrefix, "/subscriptions/") {
 			scopes = []string{scopePrefix}
 		} else {
 			scopes = []string{"/"}
+		}
+	}
+	for i, scope := range scopes {
+		if scope == "" || strings.Contains(scope, "*") {
+			azerrors.WriteARM(w, http.StatusBadRequest, "InvalidAssignableScope",
+				"assignableScopes must contain concrete ARM scopes.")
+			return
+		}
+		if scope != "/" {
+			scope = strings.TrimRight(scope, "/")
+			scopes[i] = scope
+		}
+		if p.IsRoot {
+			continue
+		}
+		allowed, err := s.Authz.Evaluate(p.ID, false, "Microsoft.Authorization/roleDefinitions/write", scope)
+		if err != nil {
+			azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
+			return
+		}
+		if !allowed {
+			azerrors.WriteARM(w, http.StatusForbidden, "AuthorizationFailed",
+				"The caller does not have permission to create a role definition with assignable scope '"+scope+"'.")
+			return
 		}
 	}
 	role := authz.CustomRoleDefinition{
@@ -320,9 +368,29 @@ func roleDefinitionList(scopePrefix string, custom []authz.CustomRoleDefinition)
 		out = append(out, authz.RoleDefinitionARM(scopePrefix, role))
 	}
 	for _, role := range custom {
-		out = append(out, customRoleDefinitionARM(scopePrefix, role))
+		if customRoleAppliesToScope(role, scopePrefix) {
+			out = append(out, customRoleDefinitionARM(scopePrefix, role))
+		}
 	}
 	return out
+}
+
+func customRoleAppliesToScope(role authz.CustomRoleDefinition, scopePrefix string) bool {
+	if scopePrefix == "" || scopePrefix == "/" {
+		return true
+	}
+	scopePrefix = strings.TrimRight(scopePrefix, "/")
+	for _, scope := range role.AssignableScopes {
+		scope = strings.TrimRight(strings.TrimSpace(scope), "/")
+		if scope == "" {
+			continue
+		}
+		if scope == "/" || strings.EqualFold(scope, scopePrefix) ||
+			strings.HasPrefix(strings.ToLower(scopePrefix), strings.ToLower(scope)+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func customRoleDefinitionARM(scopePrefix string, role authz.CustomRoleDefinition) map[string]any {

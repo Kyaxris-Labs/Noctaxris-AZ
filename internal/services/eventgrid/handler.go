@@ -883,7 +883,7 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		if _, ok := azauth.RequireDataPlaneBearer(w, r, h.Auth, h.Authz, authn.Principal.AllowsEventGrid,
-			"Microsoft.EventGrid/topics/send/action", scope); !ok {
+			"Microsoft.EventGrid/topics/events/send/action", scope); !ok {
 			return
 		}
 		if !exists {

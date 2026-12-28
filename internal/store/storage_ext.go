@@ -140,6 +140,55 @@ VALUES (?, ?, ?, ?, '')`, account, queue, body, now)
 	return QueueMessage{ID: id, Body: body, InsertedAt: now}, nil
 }
 
+// GetQueueMessage loads one message by its server-assigned id.
+func (s *Store) GetQueueMessage(account, queue string, id int64) (QueueMessage, bool, error) {
+	var m QueueMessage
+	err := s.db.QueryRow(`SELECT id, body, inserted_at FROM storage_queue_messages
+WHERE account = ? AND queue = ? AND id = ?`, account, queue, id).Scan(&m.ID, &m.Body, &m.InsertedAt)
+	if err == sql.ErrNoRows {
+		return QueueMessage{}, false, nil
+	}
+	if err != nil {
+		return QueueMessage{}, false, err
+	}
+	return m, true, nil
+}
+
+// UpdateQueueMessage replaces a received message's body and hides it for the
+// requested visibility timeout. It returns false when the message is missing.
+func (s *Store) UpdateQueueMessage(account, queue string, id int64, body string, visibilityTimeoutSec int) (bool, error) {
+	now := time.Now().UTC()
+	visibleAfter := ""
+	if visibilityTimeoutSec > 0 {
+		visibleAfter = now.Add(time.Duration(visibilityTimeoutSec) * time.Second).Format(time.RFC3339)
+	}
+	res, err := s.db.Exec(`UPDATE storage_queue_messages
+SET body = ?, visible_after = ? WHERE account = ? AND queue = ? AND id = ?`,
+		body, visibleAfter, account, queue, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// DeleteQueueMessage removes one message by id.
+func (s *Store) DeleteQueueMessage(account, queue string, id int64) (bool, error) {
+	res, err := s.db.Exec(`DELETE FROM storage_queue_messages WHERE account = ? AND queue = ? AND id = ?`,
+		account, queue, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // PeekMessages returns up to limit visible messages with ids/timestamps.
 func (s *Store) PeekMessages(account, queue string, limit int) ([]QueueMessage, error) {
 	if limit <= 0 {

@@ -15,6 +15,11 @@ import (
 func TestRoleAssignmentListIncludesInheritedAndDescendants(t *testing.T) {
 	st := openStore(t)
 	sub := config.DefaultSubscriptionID
+	for _, rgName := range []string{"rg-lab", "rg-other"} {
+		if err := st.UpsertResourceGroup(sub, rgName, "eastus"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	subScope := "/subscriptions/" + sub
 	rgScope := subScope + "/resourceGroups/rg-lab"
 	vaultScope := rgScope + "/providers/Microsoft.KeyVault/vaults/demo"

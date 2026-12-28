@@ -420,13 +420,14 @@ func (s *Service) handleDeviceCode(w http.ResponseWriter, r *http.Request) {
 		azerrors.WriteOAuth(w, http.StatusInternalServerError, "server_error", err.Error())
 		return
 	}
+	origin := s.origin(r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"device_code":      code,
 		"user_code":        userCode,
-		"verification_uri": s.base() + "/device",
+		"verification_uri": origin + "/device",
 		"expires_in":       int(deviceTTL.Seconds()),
 		"interval":         5,
-		"message":          "Enter the user_code at " + s.base() + "/device and approve with a directory user password before exchanging the device_code.",
+		"message":          "Enter the user_code at " + origin + "/device and approve with a directory user password before exchanging the device_code.",
 	})
 }
 

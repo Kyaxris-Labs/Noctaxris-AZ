@@ -157,6 +157,10 @@ func (h *Handler) imdsToken(w http.ResponseWriter, r *http.Request) {
 		writeIMDSError(w, http.StatusBadRequest, "bad_request", "api-version is required (use 2018-02-01 or later)")
 		return
 	}
+	if !imdsAPIVersionSupported(apiVersion) {
+		writeIMDSError(w, http.StatusBadRequest, "bad_request", "api-version must be 2018-02-01 or later")
+		return
+	}
 	resource := strings.TrimSpace(r.URL.Query().Get("resource"))
 	if resource == "" {
 		writeIMDSError(w, http.StatusBadRequest, "bad_request", "resource is required")
@@ -326,6 +330,22 @@ func (h *Handler) deleteSystem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+func imdsAPIVersionSupported(raw string) bool {
+	const minimum = "2018-02-01"
+	if len(raw) != 10 || raw[4] != '-' || raw[7] != '-' {
+		return false
+	}
+	for i, c := range raw {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return raw >= minimum
 }
 
 func writeIMDSError(w http.ResponseWriter, code int, errCode, desc string) {

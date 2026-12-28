@@ -31,6 +31,25 @@ func (s *Service) handleGraphMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, userJSON(u))
 }
 
+func (s *Service) handleGraphMeSubpath(w http.ResponseWriter, r *http.Request) {
+	if !s.requireGraph(w, r) {
+		return
+	}
+	p, ok := authn.PrincipalFromContext(r.Context())
+	if !ok {
+		azerrors.WriteGraph(w, http.StatusUnauthorized, "InvalidAuthenticationToken", "Access token is empty or invalid.")
+		return
+	}
+	if _, found, err := s.Store.GetDirectoryUser(p.ID); err != nil {
+		azerrors.WriteGraph(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return
+	} else if !found {
+		azerrors.WriteGraph(w, http.StatusBadRequest, "Request_BadRequest", "The request is only valid for delegated authentication.")
+		return
+	}
+	s.writeOData(w, r, []map[string]any{})
+}
+
 func (s *Service) directoryObjectByID(id string) (map[string]any, bool) {
 	id = strings.TrimSpace(id)
 	if id == "" {

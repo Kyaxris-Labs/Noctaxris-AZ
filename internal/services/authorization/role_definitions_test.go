@@ -221,6 +221,11 @@ func TestCustomRoleDefinitionsCRUDAndAssignmentEvaluation(t *testing.T) {
 func TestRoleDefinitionsAtResourceGroupAndResourceScopes(t *testing.T) {
 	st := openStore(t)
 	sub := config.DefaultSubscriptionID
+	for _, rgName := range []string{"rg-role-defs", "rg-other", "RG-Case"} {
+		if err := st.UpsertResourceGroup(sub, rgName, "eastus"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	svc := &authorization.Service{
 		Store:          st,
 		Authz:          &authz.Evaluator{Assignments: st},

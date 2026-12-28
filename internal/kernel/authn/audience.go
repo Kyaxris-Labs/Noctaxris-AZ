@@ -250,9 +250,9 @@ func (p Principal) AllowsCommunication() bool {
 }
 
 // AllowsStorage reports whether p may call Storage blob/queue/table data plane with Entra.
-// Root skips audience. ARM audience is accepted for Entra data-plane theatre; Graph is denied.
+// Root skips audience. Storage data plane requires the Storage audience; ARM and Graph are denied.
 func (p Principal) AllowsStorage() bool {
-	if p.IsRoot || p.AllowsARM() {
+	if p.IsRoot {
 		return true
 	}
 	return p.allowsKind("storage")

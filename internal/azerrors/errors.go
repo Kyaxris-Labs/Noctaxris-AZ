@@ -68,7 +68,7 @@ func Forbidden(w http.ResponseWriter, message string) {
 // InvalidAuthenticationTokenAudience writes ARM 403 for a token minted for another API.
 func InvalidAuthenticationTokenAudience(w http.ResponseWriter, message string) {
 	if message == "" {
-		message = "The access token has been obtained from wrong audience or resource. It should match https://management.azure.com or https://management.core.windows.net."
+		message = "The access token has been obtained from wrong audience or resource for this endpoint."
 	}
 	WriteARM(w, http.StatusForbidden, "InvalidAuthenticationTokenAudience", message)
 }

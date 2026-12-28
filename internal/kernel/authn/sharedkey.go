@@ -474,20 +474,56 @@ func SASPermitsRequest(sp string, r *http.Request) bool {
 	path := r.URL.Path
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	method := strings.ToUpper(r.Method)
-	if len(parts) >= 2 && strings.EqualFold(parts[0], "queue") &&
-		(method == http.MethodGet || method == http.MethodHead) {
+	if len(parts) >= 2 && strings.EqualFold(parts[0], "queue") {
 		sp = strings.ToLower(strings.TrimSpace(sp))
 		if sp == "" {
 			return false
 		}
+		has := func(letters string) bool {
+			for _, c := range letters {
+				if strings.ContainsRune(sp, c) {
+					return true
+				}
+			}
+			return false
+		}
+		isMessagesPath := len(parts) >= 4 && strings.EqualFold(parts[3], "messages")
+		hasMessageID := isMessagesPath && len(parts) == 5
 		q := r.URL.Query()
 		comp := strings.ToLower(strings.TrimSpace(q.Get("comp")))
 		restype := strings.ToLower(strings.TrimSpace(q.Get("restype")))
 		peek := strings.EqualFold(strings.TrimSpace(q.Get("peekonly")), "true") || comp == "peek"
-		if peek || comp == "metadata" || restype == "queue" {
-			return strings.ContainsRune(sp, 'r')
+		switch method {
+		case http.MethodGet, http.MethodHead:
+			if hasMessageID {
+				return false
+			}
+			if isMessagesPath {
+				if peek || comp == "metadata" || restype == "queue" {
+					return has("r")
+				}
+				return has("p")
+			}
+			hasMessageQuery := strings.TrimSpace(q.Get("numofmessages")) != "" ||
+				strings.TrimSpace(q.Get("visibilitytimeout")) != ""
+			if peek || comp == "metadata" || restype == "queue" || !hasMessageQuery {
+				return has("r")
+			}
+			return has("p")
+		case http.MethodPut:
+			if isMessagesPath {
+				return has("u")
+			}
+			return has("cw")
+		case http.MethodDelete:
+			if isMessagesPath {
+				return has("p") || has("d")
+			}
+			return has("d")
+		case http.MethodPost:
+			return has("a")
 		}
-		return strings.ContainsRune(sp, 'p')
+		return SASPermits(sp, method, path)
 	}
 	return SASPermits(sp, method, path)
 }
