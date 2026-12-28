@@ -235,7 +235,7 @@ func (h *Handler) imdsToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	aud := strings.TrimRight(resource, "/")
-	token, expiresIn, err := h.Entra.MintAccessTokenForIdentity(principalID, resolvedClientID, aud)
+	token, expiresIn, err := h.Entra.MintAccessTokenForIdentityFromRequest(principalID, resolvedClientID, aud, r)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return

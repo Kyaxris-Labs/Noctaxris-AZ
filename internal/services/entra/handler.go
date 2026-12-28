@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -108,6 +110,34 @@ func (s *Service) MintAccessTokenForIdentity(principalID, clientID, audience str
 	return s.mintAccessTokenIdentity(principalID, clientID, audience, s.base())
 }
 
+// MintAccessTokenForIdentityFromRequest mints a managed-identity token using
+// the client-facing request origin. Internal loopback requests fall back to
+// the configured public base or the public Entra issuer origin so an internal
+// listener address never appears in the token `iss` claim.
+func (s *Service) MintAccessTokenForIdentityFromRequest(principalID, clientID, audience string, r *http.Request) (token string, expiresIn int, err error) {
+	origin := s.origin(r)
+	if isLoopbackHTTPOrigin(origin) {
+		if base := s.base(); !isLoopbackHTTPOrigin(base) {
+			origin = base
+		} else {
+			origin = "https://login.microsoftonline.com"
+		}
+	}
+	return s.mintAccessTokenIdentity(principalID, clientID, audience, origin)
+}
+
+// MintAccessTokenForProvisioning issues an access token for a seeded principal
+// where no external request origin exists yet. A configured non-loopback public
+// base is kept; otherwise the public Entra issuer origin is used instead of the
+// internal loopback listener.
+func (s *Service) MintAccessTokenForProvisioning(principalID, audience string) (token string, expiresIn int, err error) {
+	origin := s.base()
+	if isLoopbackHTTPOrigin(origin) {
+		origin = "https://login.microsoftonline.com"
+	}
+	return s.mintAccessToken(principalID, audience, origin)
+}
+
 func (s *Service) mintAccessToken(principalID, audience, origin string) (token string, expiresIn int, err error) {
 	oid, appID := s.resolveTokenIdentity(principalID)
 	return s.mintAccessTokenForClaims(oid, appID, audience, origin)
@@ -122,6 +152,21 @@ func (s *Service) mintAccessTokenIdentity(principalID, clientID, audience, origi
 		appID = oid
 	}
 	return s.mintAccessTokenForClaims(oid, appID, audience, origin)
+}
+
+func isLoopbackHTTPOrigin(origin string) bool {
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(origin), "/"))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 func (s *Service) mintAccessTokenForClaims(oid, appID, audience, origin string) (token string, expiresIn int, err error) {

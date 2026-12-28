@@ -91,6 +91,10 @@ func TestStandaloneSubscriptionSeedRootIsolationAndIdempotent(t *testing.T) {
 	if authn.ClaimString(claims, "ver") != "2.0" {
 		t.Fatalf("ver %q", authn.ClaimString(claims, "ver"))
 	}
+	iss := authn.ClaimString(claims, "iss")
+	if iss != "https://login.microsoftonline.com/"+cfg.TenantID+"/v2.0" {
+		t.Fatalf("seeded access token issuer leaked or drifted: %q", iss)
+	}
 	if err := userHasDirectoryRole(st, seeded.UserID); err != nil {
 		t.Fatal(err)
 	}

@@ -124,7 +124,7 @@ func (s *Server) mintStandaloneAccessToken(userID string) (string, error) {
 	for i := 0; i < 5; i++ {
 		attempt := base.Add(time.Duration(i) * time.Second)
 		es.Now = func() time.Time { return attempt }
-		token, _, err := es.MintAccessToken(userID, authn.AudienceARM)
+		token, _, err := es.MintAccessTokenForProvisioning(userID, authn.AudienceARM)
 		if err != nil {
 			return "", err
 		}
