@@ -18,12 +18,16 @@ Azure RBAC role assignments and role definitions lite on ARM scopes.
 | `GET` | `/subscriptions/{sub}/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}` |
 | `PUT` | `/subscriptions/{sub}/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}` |
 | `DELETE` | `/subscriptions/{sub}/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}` |
+| `GET` | `/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Authorization/roleDefinitions` |
+| `GET` | `/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}` |
+| `GET` | `/subscriptions/{sub}/resourceGroups/{rg}/providers/{resourceProvider}/{resourceType}/{resourceName}/providers/Microsoft.Authorization/roleDefinitions` |
+| `GET` | `/subscriptions/{sub}/resourceGroups/{rg}/providers/{resourceProvider}/{resourceType}/{resourceName}/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}` |
 | `GET` | `/providers/Microsoft.Authorization/roleDefinitions` |
 | `GET` | `/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}` |
 | `PUT` | `/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}` |
 | `DELETE` | `/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}` |
 
-`scope` is `/subscriptions/{sub}`, `/subscriptions/{sub}/resourceGroups/{rg}`, or a resource id such as `/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.KeyVault/vaults/{name}`. `api-version` is required. Role definition reads authorize `Microsoft.Authorization/roleDefinitions/read`; writes and deletes authorize `Microsoft.Authorization/roleDefinitions/write` and `Microsoft.Authorization/roleDefinitions/delete`.
+`scope` is `/subscriptions/{sub}`, `/subscriptions/{sub}/resourceGroups/{rg}`, or a resource id such as `/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.KeyVault/vaults/{name}`. Role definition list/get resolves at subscription, resource group, resource, and tenant scopes with the same built-in catalogue and stored custom roles; list responses use the requested scope in `id`, and path segments keep request casing with ARM `resourceGroups`/`Microsoft.Authorization`/`roleDefinitions` canonicalization applied by the server. `$filter` supports `roleName eq '...'` and `type eq '...'` (including combined filters and case-insensitive matching), which is what Azure CLI and Az PowerShell use to resolve role names at `--scope`/`-Scope`. `api-version` is required. Role definition reads authorize `Microsoft.Authorization/roleDefinitions/read` at the requested scope; writes and deletes authorize `Microsoft.Authorization/roleDefinitions/write` and `Microsoft.Authorization/roleDefinitions/delete`. Owner, Contributor, Reader, and Role Based Access Control Administrator can read role definitions at resource group and resource scopes (inherited from ancestor assignments in the normal RBAC scope chain).
 
 Custom role definition body:
 
@@ -46,7 +50,7 @@ Custom role definition body:
 }
 ```
 
-`PUT` returns HTTP 200 with the ARM resource (`id`, `name`, `type`, and `properties` containing `roleName`, `type`, `description`, `permissions`, and `assignableScopes`). Role definition ids normalize to the last path segment and match case-insensitively, so assignments may reference either `/providers/Microsoft.Authorization/roleDefinitions/{id}`, a subscription-scoped path, or the bare name/GUID. Role definition lists at subscription and tenant scopes include built-ins plus stored custom roles.
+`PUT` returns HTTP 200 with the ARM resource (`id`, `name`, `type`, and `properties` containing `roleName`, `type`, `description`, `permissions`, and `assignableScopes`). Role definition ids normalize to the last path segment and match case-insensitively, so assignments may reference either `/providers/Microsoft.Authorization/roleDefinitions/{id}`, a subscription-scoped path, or the bare name/GUID. Role definition lists at subscription, resource group, resource, and tenant scopes include built-ins plus stored custom roles.
 
 ## Authz
 
@@ -101,6 +105,7 @@ Built-in GUIDs the evaluator maps (full `/providers/Microsoft.Authorization/role
 ## Emulator limits
 
 - Built-in GUIDs listed above and stored custom role definitions. Unknown role definition IDs deny.
+- Custom role definition PUT/DELETE remains subscription/tenant scoped; list/get works at subscription, resource group, resource, and tenant scopes.
 - Root principal bypasses all RBAC checks (documented in security-defaults)
 
 ## Deferred depth
@@ -120,4 +125,8 @@ curl -s --cacert lab-ca.pem -H "Authorization: Bearer $TOKEN" \
   "$BASE$SCOPE/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01"
 curl -s --cacert lab-ca.pem -H "Authorization: Bearer $TOKEN" \
   "$BASE$SCOPE/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01"
+# Resource-group and vault scope name resolution used by Azure CLI role assignment create
+az role assignment create --role "Key Vault Secrets User" \
+  --scope "/subscriptions/$SUB/resourceGroups/rg1/providers/Microsoft.KeyVault/vaults/kv1" \
+  --assignee-object-id <principal-id> --assignee-principal-type ServicePrincipal
 ```

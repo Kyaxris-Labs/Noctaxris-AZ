@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/azerrors"
+	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authn"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/store"
 )
 
@@ -33,7 +34,7 @@ func appGraphJSON(objectID, appID, displayName, created string) map[string]any {
 }
 
 func (s *Service) handleListApps(w http.ResponseWriter, r *http.Request) {
-	if !s.requireGraph(w, r) {
+	if !s.requireGraphApplicationListRead(w, r) {
 		return
 	}
 	apps, err := s.Store.ListEntraApps(s.appTenant())
@@ -113,13 +114,25 @@ func (s *Service) handleGetApp(w http.ResponseWriter, r *http.Request) {
 	if !s.requireGraph(w, r) {
 		return
 	}
-	row, ok, err := s.Store.GetEntraApp(s.appTenant(), r.PathValue("appId"))
+	p, ok := authn.PrincipalFromContext(r.Context())
+	if !ok {
+		azerrors.WriteGraph(w, http.StatusUnauthorized, "InvalidAuthenticationToken", "Access token is empty or invalid.")
+		return
+	}
+	row, found, err := s.Store.GetEntraApp(s.appTenant(), r.PathValue("appId"))
 	if err != nil {
 		azerrors.WriteGraph(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return
 	}
-	if !ok {
+	if !found {
+		if !s.graphPrincipalHasApplicationReadRole(p) && !s.graphPrincipalOwnsResource(p.ID, r.PathValue("appId")) {
+			azerrors.WriteGraph(w, http.StatusForbidden, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.")
+			return
+		}
 		azerrors.WriteGraph(w, http.StatusNotFound, "Request_ResourceNotFound", "application not found")
+		return
+	}
+	if !s.requireGraphApplicationItemRead(w, r, row.ObjectID, row.AppID) {
 		return
 	}
 	writeJSON(w, http.StatusOK, appGraphJSON(row.ObjectID, row.AppID, row.DisplayName, row.CreatedAt))

@@ -10,11 +10,13 @@ ARM control plane stays on the usual resource-group path. Registry V2 shares HTT
 |--------|------|
 | `PUT` / `GET` / `DELETE` | `/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.ContainerRegistry/registries/{name}` |
 | `GET` | `/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.ContainerRegistry/registries` |
+| `POST` | `/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.ContainerRegistry/registries/{name}/listCredentials` |
 | `GET` / `HEAD` | `/v2/` |
 | `POST` | `/v2/{name}/blobs/uploads/` |
 | `PUT` | `/v2/{name}/blobs/uploads/{uuid}?digest=sha256:...` |
 | `HEAD` / `GET` | `/v2/{name}/blobs/{digest}` |
 | `PUT` / `HEAD` / `GET` | `/v2/{name}/manifests/{reference}` |
+| `GET` | `/acr/v1/_catalog`, `/acr/v1/{repo}/_tags`, `/acr/v1/{repo}/_tags/{tag}`, `/acr/v1/{repo}/_manifests`, `/acr/v1/{repo}/_manifests/{tagOrDigest}` |
 | `GET` / `POST` | `/oauth2/token?service=&scope=` |
 
 `{name}` may include `/` (nested repositories). Blob and manifest bodies live in SQLite (`acr_blobs`, `acr_uploads`, `acr_manifests`). There is no host `docker.sock` and no DinD daemon.
@@ -36,17 +38,21 @@ ARM evaluation uses the registry resource id when an ARM row matches. Match orde
 
 `GET /oauth2/token` (and `POST`) is optional docker-login theatre. `service` must be omitted, `containerregistry.azure.net`, or `https://containerregistry.azure.net` (a trailing slash is accepted). Any other `service` is HTTP 400 and does not mint. A valid root, ARM, or ACR Bearer (or Basic where the password is that token) returns `token` / `access_token` as an RS256 lab JWT whose `aud` is always `https://containerregistry.azure.net`. `/v2/` accepts that JWT. RBAC still runs on each V2 call; the JWT `scope` query string does not grant push.
 
+`POST /oauth2/token` with `grant_type=password&username=...&password=...&service=...&scope=...` supports Azure CLI `--username/--password` admin flows. The username is the registry name and the password must match one of the registry's generated admin passwords; admin credentials only work when the registry ARM resource has `adminUserEnabled=true`. `POST .../registries/{name}/listCredentials` returns `{"username":..., "passwords":[{"name":"password","value":...},{"name":"password2","value":...}]}` for admin-enabled registries and fails closed when admin access is disabled. Resource and V2 metadata responses use the standard ACR shapes: single tag metadata wraps the object under `tag` (for `az acr manifest show-metadata` on a tag), single manifest metadata wraps it under `manifest` (digest reference), list responses use `tags`/`manifests` arrays, and manifest metadata includes `digest`, `imageSize`, `createdTime`, `lastUpdateTime`, `architecture`, `os`, `mediaType`, `configMediaType`, `tags`, and `changeableAttributes` (architecture/os are read from the stored image config blob when available).
+
 ## Detailed actions
 
-- ARM CRUD for `Microsoft.ContainerRegistry/registries` with JSON properties theatre
+- ARM CRUD for `Microsoft.ContainerRegistry/registries` with JSON properties theatre, admin credential `listCredentials`, and admin password OAuth grant
 - Monolithic blob upload (`POST` then `PUT ?digest=`) and manifest put/get by tag or digest
+- Registry V1 metadata (`_tags`, `_manifests`) compatible with Azure CLI `az acr manifest show-metadata` / `list-metadata` and repository tag listing
 - AcrPull and Reader pull-only on V2
 
 ## Not implemented
 
-- `_catalog` / tag list APIs
+- Registry catalog listing beyond the existing catalog read authorization gate and ACR V1 `_catalog` endpoint
 - Chunked `PATCH` blob uploads
 - Nested engine image build or host Docker socket
+- ACR credential regeneration (`regenerateCredential`) and non-admin token credentials
 
 ## CLI smoke
 
@@ -61,6 +67,12 @@ curl -i http://127.0.0.1:4599/v2/
 
 curl -H "Authorization: Bearer $ROOT_TOKEN" http://127.0.0.1:4599/v2/
 # 200 {}
+
+# With a logged-in Azure CLI profile and a cloud suffix pointing at the lab host:
+az acr manifest show-metadata -r demo -n demo/app:latest -o json
+az acr manifest list-metadata -r demo -n demo/app -o json
+az acr credential show -n demo -o json   # when adminUserEnabled=true
+az acr manifest show-metadata -r demo -n demo/app:latest --username demo --password <admin-password> -o json
 ```
 
 ## Deferred depth

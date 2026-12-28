@@ -24,6 +24,7 @@ type Service struct {
 	PublicBase        string // e.g. http://127.0.0.1:4599
 	FollowRequestHost bool   // advertise request Host in discovery and lab iss
 	StripProduct      bool   // prefer /_lab/oidc-lab issuer when true
+	LabOIDCIssuer     string // pinned lab OIDC issuer URL (issuer identity and minted iss)
 	Now               func() time.Time
 	AuditNow          func() time.Time
 
@@ -244,15 +245,19 @@ func (s *Service) handleOIDCDiscovery(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token_endpoint":                        tokenPath,
-		"token_endpoint_auth_methods_supported": []string{"client_secret_post", "private_key_jwt"},
+		"token_endpoint_auth_methods_supported": []string{"client_secret_post", "client_secret_basic", "private_key_jwt"},
 		"jwks_uri":                              jwksPath,
 		"issuer":                                issuer,
 		"authorization_endpoint":                base + "/" + tenant + "/oauth2/v2.0/authorize",
 		"device_authorization_endpoint":         base + "/" + tenant + "/oauth2/v2.0/devicecode",
+		"end_session_endpoint":                  base + "/" + tenant + "/oauth2/v2.0/logout",
 		"response_types_supported":              []string{"code", "id_token", "token", "code id_token"},
+		"response_modes_supported":              []string{"query", "fragment", "form_post"},
+		"grant_types_supported":                 []string{"authorization_code", "client_credentials", "password", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code", "urn:ietf:params:oauth:grant-type:jwt-bearer"},
 		"id_token_signing_alg_values_supported": []string{"RS256"},
 		"subject_types_supported":               []string{"pairwise"},
 		"scopes_supported":                      []string{"openid", "profile", "email", "offline_access"},
+		"request_uri_parameter_supported":       false,
 	})
 }
 

@@ -235,8 +235,7 @@ func builtInRoleGrants(roleDefID, action string) (granted bool, recognized bool)
 	case roleHasGUID(role, guidAcrRepositoryReader):
 		return isAcrPullAction(act), true
 	case roleHasGUID(role, guidAcrRepositoryCatalogLister):
-		// Catalog listing has no dedicated route; keep it from granting anything else.
-		return false, true
+		return isAcrCatalogAction(act), true
 	case roleHasGUID(role, guidStorageBlobDataOwner):
 		return isStorageBlobDataAction(act), true
 	case roleHasGUID(role, guidStorageBlobDataContributor):
@@ -403,7 +402,10 @@ func isAppConfigDataReadAction(act string) bool {
 }
 
 func isCosmosDataPlaneAction(act string) bool {
-	return strings.Contains(act, "microsoft.documentdb/databaseaccounts/sqldatabases/") ||
+	// ARM sqlDatabases/read and sqlDatabases/containers/read are control-plane
+	// metadata actions granted by Owner/Contributor/Reader. Only item data
+	// actions below them belong to Cosmos data roles.
+	return strings.Contains(act, "microsoft.documentdb/databaseaccounts/sqldatabases/containers/items/") ||
 		strings.Contains(act, "microsoft.documentdb/databaseaccounts/docs/") ||
 		(strings.Contains(act, "microsoft.documentdb/databaseaccounts/") &&
 			(strings.Contains(act, "/items/") || strings.Contains(act, "/dbs/") || strings.Contains(act, "/colls/")))
@@ -489,6 +491,10 @@ func isAcrPullAction(act string) bool {
 	return strings.Contains(act, "/pull")
 }
 
+func isAcrCatalogAction(act string) bool {
+	return strings.Contains(act, "containerregistry/registries/catalog/read")
+}
+
 func isEventHubsSendAction(act string) bool {
 	if !strings.Contains(act, "eventhub") {
 		return false
@@ -549,7 +555,7 @@ const (
 	RoleStorageAccountKeyOperatorServiceRole = RoleStorageAccountKeyOperator
 	// RoleContainerRegistryRepositoryReader grants registry pull/read equivalent to AcrPull.
 	RoleContainerRegistryRepositoryReader = "/providers/Microsoft.Authorization/roleDefinitions/" + guidAcrRepositoryReader
-	// RoleContainerRegistryRepositoryCatalogLister is catalogued; no catalog route exists yet.
+	// RoleContainerRegistryRepositoryCatalogLister grants registry catalog listing.
 	RoleContainerRegistryRepositoryCatalogLister = "/providers/Microsoft.Authorization/roleDefinitions/" + guidAcrRepositoryCatalogLister
 	// Storage Blob / Queue / Table data-plane built-in roles (Azure published GUIDs).
 	RoleStorageBlobDataOwner        = "/providers/Microsoft.Authorization/roleDefinitions/" + guidStorageBlobDataOwner

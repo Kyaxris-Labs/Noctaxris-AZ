@@ -23,9 +23,13 @@ const (
 	EnvIMDSTrustedCIDR        = "NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR"
 	EnvPublicURL              = "NOCTAXRIS_AZ_PUBLIC_URL"
 	EnvTLSAuto                = "NOCTAXRIS_AZ_TLS_AUTO"
+	EnvDisableDefaultUsers    = "NOCTAXRIS_AZ_DISABLE_DEFAULT_USERS"
+	EnvSeedDefaultUsers       = "NOCTAXRIS_AZ_SEED_DEFAULT_USERS"
+	EnvLabOIDCIssuer          = "NOCTAXRIS_AZ_LAB_OIDC_ISSUER"
 
 	DefaultListenAddr           = "127.0.0.1:4599"
 	DefaultAMQPListenAddr       = "127.0.0.1:5672"
+	DefaultAMQPSListenAddr      = "127.0.0.1:5671"
 	DefaultCloudHostsListenAddr = "127.0.0.1:8443"
 	DefaultDataRoot             = "/var/lib/noctaxris-az"
 	// Fixed lab GUIDs (not secrets).
@@ -53,6 +57,7 @@ const (
 type Config struct {
 	ListenAddr             string
 	AMQPListenAddr         string
+	AMQPSListenAddr        string
 	DataRoot               string
 	MasterKeyPath          string
 	TLSCertFile            string
@@ -80,6 +85,11 @@ type Config struct {
 	DefenderInject bool
 	// StripProduct hides product-branded ops paths and display labels (default off).
 	StripProduct bool
+	// DisableDefaultUsers skips seeding lab-admin@lab.local / lab-user@lab.local.
+	DisableDefaultUsers bool
+	// LabOIDCIssuer pins the lab OIDC issuer identity URL (issuer and minted iss).
+	// Empty keeps deriving it from the request origin / public base.
+	LabOIDCIssuer string
 	// IMDSTrustedCIDRs are extra RemoteAddr networks that may mint IMDS tokens.
 	// Nil when NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR is empty. Loopback and link-local stay allowed.
 	IMDSTrustedCIDRs []*net.IPNet
@@ -90,6 +100,7 @@ func LoadFromEnv() (Config, error) {
 	cfg := Config{
 		ListenAddr:             getenv("NOCTAXRIS_AZ_LISTEN", DefaultListenAddr),
 		AMQPListenAddr:         getenv("NOCTAXRIS_AZ_AMQP_LISTEN", DefaultAMQPListenAddr),
+		AMQPSListenAddr:        getenv("NOCTAXRIS_AZ_AMQPS_LISTEN", DefaultAMQPSListenAddr),
 		DataRoot:               getenv("NOCTAXRIS_AZ_DATA_ROOT", DefaultDataRoot),
 		MasterKeyPath:          getenv("NOCTAXRIS_AZ_MASTER_KEY_FILE", ""),
 		TLSCertFile:            getenv("NOCTAXRIS_AZ_TLS_CERT", ""),
@@ -111,6 +122,15 @@ func LoadFromEnv() (Config, error) {
 		LogsInject:             envTruthy(EnvLogsInject),
 		DefenderInject:         envTruthy(EnvDefenderInject),
 		StripProduct:           envTruthy(EnvStripProduct),
+		DisableDefaultUsers:    DefaultUsersDisabled(),
+		LabOIDCIssuer:          strings.TrimSpace(getenv(EnvLabOIDCIssuer, "")),
+	}
+	if cfg.LabOIDCIssuer != "" {
+		normalized, ok := NormalizeLabOIDCIssuer(cfg.LabOIDCIssuer)
+		if !ok {
+			return Config{}, fmt.Errorf("%s must be an http(s) issuer URL on /_lab/oidc-lab or /_noctaxris-az/oidc-lab", EnvLabOIDCIssuer)
+		}
+		cfg.LabOIDCIssuer = normalized
 	}
 	if cfg.CloudHosts && strings.TrimSpace(cfg.CloudHostsListen) == "" {
 		cfg.CloudHostsListen = DefaultCloudHostsListenAddr
@@ -122,6 +142,9 @@ func LoadFromEnv() (Config, error) {
 		return Config{}, err
 	}
 	if err := ValidateAMQPListenSecurity(cfg); err != nil {
+		return Config{}, err
+	}
+	if err := ValidateAMQPSListenSecurity(cfg); err != nil {
 		return Config{}, err
 	}
 	if err := ValidateCloudHostsListen(cfg); err != nil {
@@ -183,6 +206,23 @@ func envTruthy(key string) bool {
 // StripProductEnabled reports whether NOCTAXRIS_AZ_STRIP_PRODUCT is truthy.
 func StripProductEnabled() bool {
 	return envTruthy(EnvStripProduct)
+}
+
+// DefaultUsersDisabled reports whether default lab users seeding is disabled.
+// NOCTAXRIS_AZ_DISABLE_DEFAULT_USERS truthy disables it; as an alias,
+// NOCTAXRIS_AZ_SEED_DEFAULT_USERS=0/false/no/off also disables it.
+func DefaultUsersDisabled() bool {
+	for _, key := range []string{EnvSeedDefaultUsers, "SEED_DEFAULT_USERS"} {
+		if raw, ok := os.LookupEnv(key); ok {
+			switch strings.ToLower(strings.TrimSpace(raw)) {
+			case "0", "false", "no", "off":
+				return true
+			case "1", "true", "yes", "on":
+				return false
+			}
+		}
+	}
+	return envTruthy(EnvDisableDefaultUsers)
 }
 
 // OpsPathPrefix returns the ops path prefix for health/ready/version.
@@ -471,16 +511,74 @@ func LabOIDCIssuerPath(raw string) (string, bool) {
 	return "", false
 }
 
+// NormalizeIssuerURL canonicalizes an http(s) issuer URL for exact comparison.
+// Scheme and host are lowercased, default ports are dropped, trailing slashes are trimmed.
+// Userinfo, query strings, and fragments are rejected.
+func NormalizeIssuerURL(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if hostname == "" {
+		return "", false
+	}
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	host := hostname
+	if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	path := strings.TrimRight(u.Path, "/")
+	if path != "" && !strings.HasPrefix(path, "/") {
+		return "", false
+	}
+	if strings.Contains(path, "//") || strings.Contains(path, "\\") || strings.Contains(path, "/../") || strings.HasSuffix(path, "/..") {
+		return "", false
+	}
+	return scheme + "://" + host + path, true
+}
+
+// NormalizeLabOIDCIssuer canonicalizes a lab OIDC issuer URL and requires a lab path.
+func NormalizeLabOIDCIssuer(raw string) (string, bool) {
+	normalized, ok := NormalizeIssuerURL(raw)
+	if !ok {
+		return "", false
+	}
+	if _, ok := LabOIDCIssuerPath(normalized); !ok {
+		return "", false
+	}
+	return normalized, true
+}
+
 // LabOIDCIssuersMatch reports whether two federated issuer strings refer to the same issuer.
-// Equal strings match. Lab OIDC URLs also match when both paths are the same lab path, ignoring host.
-// Unrelated issuers do not match.
+// Equal strings match. Two lab OIDC URLs match only when scheme, host, port, and lab path all match.
+// Unrelated issuers stay exact string compares.
 func LabOIDCIssuersMatch(stored, presented string) bool {
 	if stored == presented {
 		return true
 	}
 	sp, sok := LabOIDCIssuerPath(stored)
 	pp, pok := LabOIDCIssuerPath(presented)
-	return sok && pok && sp == pp
+	if !sok || !pok || sp != pp {
+		return false
+	}
+	sn, snok := NormalizeIssuerURL(stored)
+	pn, pnok := NormalizeIssuerURL(presented)
+	return snok && pnok && sn == pn
 }
 
 func advertisedHostOK(host string) bool {
@@ -503,7 +601,7 @@ func (c Config) CAPath() string {
 
 // ValidateAMQPListenSecurity fails closed for non-loopback AMQP without allow.
 func ValidateAMQPListenSecurity(c Config) error {
-	if ListenIsLoopback(c.AMQPListenAddr) {
+	if ListenIsLoopback(c.AMQPListenAddr) || amqpDisabled(c.AMQPListenAddr) {
 		return nil
 	}
 	if c.AllowNonLoopbackListen || envTruthy(EnvAllowNonLoopbackListen) {
@@ -512,3 +610,27 @@ func ValidateAMQPListenSecurity(c Config) error {
 	return fmt.Errorf("NOCTAXRIS_AZ_AMQP_LISTEN %q is non-loopback; set %s=1 when host publish stays loopback (Compose)",
 		c.AMQPListenAddr, EnvAllowNonLoopbackListen)
 }
+
+func amqpDisabled(addr string) bool {
+	switch strings.ToLower(strings.TrimSpace(addr)) {
+	case "off", "disabled", "none", "-":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateAMQPSListenSecurity fails closed for non-loopback AMQPS without allow.
+func ValidateAMQPSListenSecurity(c Config) error {
+	if strings.TrimSpace(c.AMQPSListenAddr) == "" || amqpDisabled(c.AMQPSListenAddr) || ListenIsLoopback(c.AMQPSListenAddr) {
+		return nil
+	}
+	if c.AllowNonLoopbackListen || envTruthy(EnvAllowNonLoopbackListen) {
+		return nil
+	}
+	return fmt.Errorf("NOCTAXRIS_AZ_AMQPS_LISTEN %q is non-loopback; set %s=1 when host publish stays loopback (Compose)",
+		c.AMQPSListenAddr, EnvAllowNonLoopbackListen)
+}
+
+// AMQPSDisabled reports whether addr disables the TLS AMQP listener.
+func AMQPSDisabled(addr string) bool { return amqpDisabled(addr) }

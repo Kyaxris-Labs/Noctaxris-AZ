@@ -98,9 +98,9 @@ Release tag push and nightly Hub publish run [`.github/workflows/ci-required.yml
 
 ## Compose overlays (lab opt-in)
 
-Default `docker/compose.yaml` stays loopback-published (`127.0.0.1:4599` HTTP and `127.0.0.1:5672` AMQP lite; both always mapped) and nested engine off. Use overlays only when nested compute is needed.
+Default `docker/compose.yaml` stays loopback-published (`127.0.0.1:4599` HTTP, `127.0.0.1:5671` AMQPS, and `127.0.0.1:5672` plaintext AMQP compatibility; all mapped) and nested engine off. Use overlays only when nested compute is needed.
 
 | Overlay | When |
 |---------|------|
 | `docker/compose.engine.yaml` | Opt-in restricted DinD (`noctaxris-az-engine`). Sets `NOCTAXRIS_AZ_DOCKER_HOST` / `NOCTAXRIS_AZ_DOCKER_CERT_PATH`. No host publish of 2375/2376. Never mounts host `docker.sock` |
-| `docker/compose.engine-privileged.yaml` | Restricted DinD cannot start nested containers (Desktop/WSL edge cases). Privileged DinD is a host workaround, not the secure default. Keep host publish on `127.0.0.1:4599` and `127.0.0.1:5672` |
+| `docker/compose.engine-privileged.yaml` | Restricted DinD cannot start nested containers (Desktop/WSL edge cases). Privileged DinD is a host workaround, not the secure default. Keep host publish on `127.0.0.1:4599`, `127.0.0.1:5671`, and `127.0.0.1:5672` |

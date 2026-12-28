@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS servicebus_namespaces (
 CREATE TABLE IF NOT EXISTS servicebus_queues (
   namespace TEXT NOT NULL,
   name TEXT NOT NULL,
+  properties_json TEXT NOT NULL DEFAULT '{}',
   PRIMARY KEY (namespace, name)
 );
 
@@ -178,7 +179,25 @@ CREATE TABLE IF NOT EXISTS servicebus_messages (
   queue TEXT NOT NULL,
   body BLOB NOT NULL,
   locked_until TEXT NOT NULL DEFAULT '',
-  inserted_at TEXT NOT NULL
+  inserted_at TEXT NOT NULL,
+  session_id TEXT NOT NULL DEFAULT '',
+  dead_letter INTEGER NOT NULL DEFAULT 0,
+  delivery_count INTEGER NOT NULL DEFAULT 0,
+  lock_token TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'active',
+  raw_message BLOB,
+  dead_letter_reason TEXT NOT NULL DEFAULT '',
+  dead_letter_description TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS servicebus_auth_rules (
+  namespace TEXT NOT NULL,
+  entity TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  rights TEXT NOT NULL DEFAULT '',
+  primary_key_sealed BLOB NOT NULL,
+  secondary_key_sealed BLOB NOT NULL,
+  PRIMARY KEY (namespace, entity, name)
 );
 
 CREATE TABLE IF NOT EXISTS appconfig_stores (
@@ -339,6 +358,8 @@ CREATE TABLE IF NOT EXISTS eventhubs_hubs (
   namespace TEXT NOT NULL,
   name TEXT NOT NULL,
   partition_count INTEGER NOT NULL DEFAULT 2,
+  created_at TEXT NOT NULL DEFAULT '',
+  properties_json TEXT NOT NULL DEFAULT '{}',
   PRIMARY KEY (namespace, name)
 );
 
@@ -346,6 +367,9 @@ CREATE TABLE IF NOT EXISTS eventhubs_consumer_groups (
   namespace TEXT NOT NULL,
   hub TEXT NOT NULL,
   name TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  properties_json TEXT NOT NULL DEFAULT '{}',
   PRIMARY KEY (namespace, hub, name)
 );
 
@@ -355,7 +379,10 @@ CREATE TABLE IF NOT EXISTS eventhubs_messages (
   hub TEXT NOT NULL,
   partition_id TEXT NOT NULL,
   body BLOB NOT NULL,
-  inserted_at TEXT NOT NULL
+  inserted_at TEXT NOT NULL,
+  sequence_number INTEGER NOT NULL DEFAULT 0,
+  offset TEXT NOT NULL DEFAULT '',
+  raw_message BLOB
 );
 
 CREATE TABLE IF NOT EXISTS eventhubs_captured (
@@ -365,6 +392,16 @@ CREATE TABLE IF NOT EXISTS eventhubs_captured (
   partition_id TEXT NOT NULL,
   body BLOB NOT NULL,
   inserted_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS eventhubs_auth_rules (
+  namespace TEXT NOT NULL,
+  entity TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  rights TEXT NOT NULL,
+  primary_key_sealed BLOB NOT NULL,
+  secondary_key_sealed BLOB NOT NULL,
+  PRIMARY KEY (namespace, entity, name)
 );
 
 CREATE TABLE IF NOT EXISTS eventgrid_topics (
@@ -572,6 +609,7 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
   token_hash TEXT PRIMARY KEY,
   principal_id TEXT NOT NULL,
   audience TEXT NOT NULL DEFAULT '',
+  client_id TEXT NOT NULL DEFAULT '',
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -629,5 +667,52 @@ CREATE TABLE IF NOT EXISTS acr_manifests (
   content BLOB NOT NULL,
   media_type TEXT NOT NULL DEFAULT 'application/vnd.docker.distribution.manifest.v2+json',
   PRIMARY KEY (name, reference)
+);
+
+CREATE TABLE IF NOT EXISTS acr_blob_repos (
+  repo_key TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  PRIMARY KEY (repo_key, digest)
+);
+
+CREATE TABLE IF NOT EXISTS eventgrid_topic_meta (
+  subscription_id TEXT NOT NULL,
+  resource_group TEXT NOT NULL,
+  name TEXT NOT NULL,
+  properties_json TEXT NOT NULL DEFAULT '{}',
+  sku_json TEXT NOT NULL DEFAULT '{}',
+  tags_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY (subscription_id, resource_group, name)
+);
+
+CREATE TABLE IF NOT EXISTS eventgrid_subscription_meta (
+  source_scope TEXT NOT NULL,
+  name TEXT NOT NULL,
+  topic TEXT NOT NULL DEFAULT '',
+  subscription_id TEXT NOT NULL DEFAULT '',
+  resource_group TEXT NOT NULL DEFAULT '',
+  endpoint_type TEXT NOT NULL DEFAULT 'WebHook',
+  destination_url TEXT NOT NULL DEFAULT '',
+  filter_json TEXT NOT NULL DEFAULT '{}',
+  event_delivery_schema TEXT NOT NULL DEFAULT 'EventGridSchema',
+  labels_json TEXT NOT NULL DEFAULT '[]',
+  retry_policy_json TEXT NOT NULL DEFAULT '',
+  expiration_time_utc TEXT NOT NULL DEFAULT '',
+  provisioning_state TEXT NOT NULL DEFAULT 'Succeeded',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (source_scope, name)
+);
+
+CREATE TABLE IF NOT EXISTS keyvault_secret_meta (
+  vault TEXT NOT NULL,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  content_type TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY (vault, name, version)
 );
 `

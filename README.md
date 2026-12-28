@@ -11,8 +11,9 @@ docker pull kyaxris/noctaxris-az:latest
 # Container bind is 0.0.0.0; generate unique roots (shipped example pair is refused).
 ROOT_ID="$(openssl rand -hex 16)"
 ROOT_TOKEN="$(openssl rand -hex 32)"
-docker run -d --name noctaxris-az -p 127.0.0.1:4599:4599 -p 127.0.0.1:5672:5672 \
+docker run -d --name noctaxris-az -p 127.0.0.1:4599:4599 -p 127.0.0.1:5671:5671 -p 127.0.0.1:5672:5672 \
   -e NOCTAXRIS_AZ_LISTEN=0.0.0.0:4599 \
+  -e NOCTAXRIS_AZ_AMQPS_LISTEN=0.0.0.0:5671 \
   -e NOCTAXRIS_AZ_AMQP_LISTEN=0.0.0.0:5672 \
   -e NOCTAXRIS_AZ_ALLOW_NONLOOPBACK_LISTEN=1 \
   -e NOCTAXRIS_AZ_TLS_AUTO=1 \
@@ -31,7 +32,7 @@ curl -k https://127.0.0.1:4599/_noctaxris-az/health
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Kyaxris-Labs/Noctaxris-AZ" alt="MIT License"></a>
 </p>
 
-Point Azure clients at `https://127.0.0.1:4599` with the lab CA and `Authorization: Bearer <token>` (Storage Shared Key / SAS; Service Bus AMQP on `:5672`). Azure CLI and azure-core require HTTPS for Bearer.
+Point Azure clients at `https://127.0.0.1:4599` with the lab CA and `Authorization: Bearer <token>` (Storage Shared Key / SAS; Service Bus AMQPS on `:5671`, plaintext compatibility on `:5672`). Azure CLI and azure-core require HTTPS for Bearer.
 
 Go module: [`github.com/Kyaxris-Labs/Noctaxris-AZ`](https://github.com/Kyaxris-Labs/Noctaxris-AZ). Image tags: `latest`, semver releases, and `nightly` from CI.
 
@@ -41,7 +42,7 @@ Go module: [`github.com/Kyaxris-Labs/Noctaxris-AZ`](https://github.com/Kyaxris-L
 |---|---|
 | Lab fidelity | Entra (ROPC + apps lite), Managed Identity (user + system), ARM/RBAC, Key Vault (+ certs), Storage, Cosmos, Service Bus/Event Hubs/Event Grid, nested SQL/Postgres/Redis/ACR theatre, Network/VM/AKS, App/edge/AI labs, Monitor/Log Analytics |
 | Secure defaults | Loopback publish only. No host `docker.sock`. Master key outside the data root |
-| Dual listeners | HTTPS `:4599` (TLS auto in stock Compose) plus AMQP lite `:5672` for Service Bus clients |
+| Listeners | HTTPS `:4599` (TLS auto in stock Compose), Service Bus AMQPS `:5671`, and plaintext AMQP compatibility `:5672` |
 | Nested compute | DinD via Compose engine over TLS is opt-in when present. Default Functions invoke stays mock |
 
 ## Quick start
@@ -54,8 +55,9 @@ docker pull kyaxris/noctaxris-az:latest
 ROOT_ID="$(openssl rand -hex 16)"
 ROOT_TOKEN="$(openssl rand -hex 32)"
 
-docker run -d --name noctaxris-az -p 127.0.0.1:4599:4599 -p 127.0.0.1:5672:5672 \
+docker run -d --name noctaxris-az -p 127.0.0.1:4599:4599 -p 127.0.0.1:5671:5671 -p 127.0.0.1:5672:5672 \
   -e NOCTAXRIS_AZ_LISTEN=0.0.0.0:4599 \
+  -e NOCTAXRIS_AZ_AMQPS_LISTEN=0.0.0.0:5671 \
   -e NOCTAXRIS_AZ_AMQP_LISTEN=0.0.0.0:5672 \
   -e NOCTAXRIS_AZ_ALLOW_NONLOOPBACK_LISTEN=1 \
   -e NOCTAXRIS_AZ_TLS_AUTO=1 \
@@ -73,7 +75,7 @@ curl --cacert lab-ca.pem -H "Authorization: Bearer $ROOT_TOKEN" \
   "https://127.0.0.1:4599/subscriptions/$SUB?api-version=2022-12-01"
 ```
 
-When Compose files are present, copy `docker/.env.example` to `docker/.env`, replace both root values with unique lab credentials, then `docker compose -f docker/compose.yaml --env-file docker/.env up --build`. Stock Compose enables TLS auto and `NOCTAXRIS_AZ_PUBLIC_URL=https://127.0.0.1:4599`. Host publish is `127.0.0.1:4599` and `127.0.0.1:5672` (AMQP lite). Per-service smoke: [docs/services/](docs/services/index.md).
+When Compose files are present, copy `docker/.env.example` to `docker/.env`, replace both root values with unique lab credentials, then `docker compose -f docker/compose.yaml --env-file docker/.env up --build`. Stock Compose enables TLS auto and `NOCTAXRIS_AZ_PUBLIC_URL=https://127.0.0.1:4599`. Host publish is `127.0.0.1:4599`, `127.0.0.1:5671` (AMQPS), and `127.0.0.1:5672` (plaintext AMQP). Per-service smoke: [docs/services/](docs/services/index.md).
 
 ## Client environments
 
@@ -81,8 +83,8 @@ HTTPS `:4599` with TLS auto is the stock path. Download `GET /_noctaxris-az/ca.p
 
 | Client | Point it at the lab |
 |--------|---------------------|
-| Azure CLI | Trust the lab CA, then `az cloud register -n NoctaxrisAZ --endpoint-resource-manager https://127.0.0.1:4599 --endpoint-active-directory https://127.0.0.1:4599 --endpoint-microsoft-graph-resource-id https://127.0.0.1:4599` and `az cloud set -n NoctaxrisAZ`. Prefer `az login --service-principal` with a seeded app registration secret (not a static one-hour JWT). |
-| Az PowerShell | `Add-AzEnvironment` with HTTPS endpoints, then `Connect-AzAccount -Environment NoctaxrisAZ -ServicePrincipal ...` |
+| Azure CLI | Trust the lab CA, run `az config set core.instance_discovery=false`, then `az cloud register -n NoctaxrisAZ --endpoint-resource-manager https://127.0.0.1:4599 --endpoint-active-directory https://127.0.0.1:4599 --endpoint-active-directory-resource-id https://management.azure.com/ --endpoint-microsoft-graph-resource-id https://127.0.0.1:4599` and `az cloud set -n NoctaxrisAZ`. Prefer `az login --service-principal` with a seeded app registration secret (not a static one-hour JWT). |
+| Az PowerShell | Trust the lab CA, `Add-AzEnvironment` with HTTPS endpoints (including `-ActiveDirectoryServiceEndpointResourceId https://management.azure.com/`), then `Connect-AzAccount -Environment NoctaxrisAZ -ServicePrincipal -Credential ... -Tenant ...`; `Update-AzConfig -DisableInstanceDiscovery $true` skips the external discovery timeout. |
 | Microsoft Graph PowerShell | `Add-MgEnvironment` with HTTPS Graph/AAD endpoints, then `Connect-MgGraph -Environment NoctaxrisAZ` |
 | Host/SNI AzureCloud | `NOCTAXRIS_AZ_CLOUD_HOSTS=1`; lab CA from `GET /_noctaxris-az/ca.pem` or secrets next to `master.key` |
 | Prowler Azure | Same Host/SNI path (AzureCloud URLs). Live `prowler` is not executed; smokes skip when the binary is missing. |
@@ -178,13 +180,13 @@ Open the service matrix for detailed actions and gaps. Full notes and CLI smoke:
     <tr>
       <td rowspan="3" align="center" valign="middle">Messaging</td>
       <td>Service Bus</td>
-      <td>Queues + topics/subscriptions; AMQP lite; missing-queue <code>MessagingEntityNotFound</code>; session/dead-letter theatre.</td>
-      <td>Premium sessions depth; JMS; AMQP peek.</td>
+      <td>Queues, authorization rules, AMQP 1.0 over TLS (SASL/CBS) with peek-lock, peek, defer, dead-letter; official <code>azure-servicebus</code> SDK and Azure CLI.</td>
+      <td>Topics over AMQP; session receivers; JMS; scheduled delay.</td>
     </tr>
     <tr>
       <td>Event Hubs</td>
-      <td>Namespaces/hubs/consumer groups; namespace properties (<code>disableLocalAuth</code>, retention, SKU); namespace-scoped Data Sender/Receiver/Owner; HTTP send; non-destructive retained stream listing (<code>messages</code> and <code>capturedEvents</code> alias).</td>
-      <td>Kafka capture to Blob; Schema Registry; AMQP/Kafka receive.</td>
+      <td>Namespaces/hubs/consumer groups and authorization rules; AMQP 1.0 over TLS (`:5671`, `:5672` plaintext fallback) sharing the Service Bus listener; SAS rules or AAD with strict <code>https://eventhubs.azure.net</code> audience and namespace-scoped Data Sender/Receiver/Owner; <code>disableLocalAuth</code>; partitions, <code>$management</code>, batch sends, retained non-destructive consumer reads; official <code>azure-eventhub</code> SDK and Azure CLI.</td>
+      <td>Kafka capture to Blob; Schema Registry; persistent checkpoints/consumer-group rebalancing; time-based retention purge.</td>
     </tr>
     <tr>
       <td>Event Grid</td>
@@ -243,10 +245,10 @@ Open the service matrix for detailed actions and gaps. Full notes and CLI smoke:
 
 | Setting | Value |
 |---------|--------|
-| Listen | `127.0.0.1:4599` (HTTPS with TLS auto in stock Compose) and `127.0.0.1:5672` |
+| Listen | `127.0.0.1:4599` (HTTPS with TLS auto in stock Compose), `127.0.0.1:5671` (AMQPS), and `127.0.0.1:5672` (plaintext AMQP) |
 | Docker | No host `docker.sock` (nested DinD opt-in via Compose engine overlay) |
 | Nested compute | Opt-in (`compose.engine.yaml`). Default Functions invoke stays mock |
-| Data ports | Compose publishes `127.0.0.1:4599` and `127.0.0.1:5672` |
+| Data ports | Compose publishes `127.0.0.1:4599`, `127.0.0.1:5671`, and `127.0.0.1:5672` |
 | API replicas | **One process per data root.** Multi-replica against the same SQLite volume is unsupported and can corrupt state |
 | Credentials | Root client id + Bearer token via env injection |
 | At rest | Master key on sibling secrets volume; sensitive columns sealed |
@@ -259,7 +261,7 @@ Loopback API only. Nested DinD over TLS is opt-in. No host `docker.sock`.
 ```mermaid
 flowchart LR
   Client["Azure CLI / SDK"] --> Port["127.0.0.1:4599"]
-  Client --> AMQP["127.0.0.1:5672"]
+  Client --> AMQP["AMQPS 127.0.0.1:5671"]
   Port --> API["noctaxris-az API"]
   AMQP --> API
   API -.->|"TLS DinD"| Engine["noctaxris-az-engine DinD"]

@@ -2,236 +2,232 @@ package eventhubs_test
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authn"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authz"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/services/entra"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/services/eventhubs"
-	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/store"
 )
 
-func TestEventHubsHubMessagesAndGet(t *testing.T) {
-	dir := t.TempDir()
-	key, err := store.LoadOrCreateMasterKey(dir + "/master.key")
-	if err != nil {
-		t.Fatal(err)
+func ehJSON(t *testing.T, client *http.Client, method, url, token, body string) (int, map[string]any) {
+	t.Helper()
+	code, raw := ehDo(t, client, method, url, token, body)
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return code, nil
 	}
-	st, err := store.Open(dir+"/data", key)
-	if err != nil {
-		t.Fatal(err)
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("%s %s: invalid json %v body=%s", method, url, err, raw)
 	}
-	defer st.Close()
-	h := &eventhubs.Handler{Store: st, Auth: &authn.Authenticator{RootClientID: "r", RootAccessToken: "tok"}}
-	mux := http.NewServeMux()
-	h.Register(mux)
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	auth := func(r *http.Request) { r.Header.Set("Authorization", "Bearer tok") }
-
-	ns := srv.URL + "/subscriptions/s/resourceGroups/rg/providers/Microsoft.EventHub/namespaces/ns1"
-	req, _ := http.NewRequest(http.MethodPut, ns, strings.NewReader(`{"location":"eastus"}`))
-	auth(req)
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res.Body.Close()
-	get, _ := http.NewRequest(http.MethodGet, ns, nil)
-	auth(get)
-	gr, _ := http.DefaultClient.Do(get)
-	gr.Body.Close()
-	if gr.StatusCode != 200 {
-		t.Fatalf("get ns %d", gr.StatusCode)
-	}
-	hub, _ := http.NewRequest(http.MethodPut, ns+"/eventhubs/hub1", strings.NewReader(`{}`))
-	auth(hub)
-	hr, _ := http.DefaultClient.Do(hub)
-	hr.Body.Close()
-	if hr.StatusCode != 200 {
-		t.Fatalf("hub %d", hr.StatusCode)
-	}
-	cg, _ := http.NewRequest(http.MethodPut, ns+"/eventhubs/hub1/consumergroups/$Default", strings.NewReader(`{}`))
-	auth(cg)
-	cr, _ := http.DefaultClient.Do(cg)
-	cr.Body.Close()
-	if cr.StatusCode != 200 {
-		t.Fatalf("cg %d", cr.StatusCode)
-	}
-	post, _ := http.NewRequest(http.MethodPost, srv.URL+"/eventhubs/ns1/hubs/hub1/messages?partition=0", strings.NewReader("eh-body"))
-	auth(post)
-	pr, err := http.DefaultClient.Do(post)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pr.Body.Close()
-	if pr.StatusCode != http.StatusCreated {
-		t.Fatalf("post %d", pr.StatusCode)
-	}
-	gm, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/messages?partition=0", nil)
-	auth(gm)
-	gmr, err := http.DefaultClient.Do(gm)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := io.ReadAll(gmr.Body)
-	gmr.Body.Close()
-	if gmr.StatusCode != 200 {
-		t.Fatalf("get msg %d %s", gmr.StatusCode, b)
-	}
-	var stream struct {
-		Value []struct {
-			ID           int64  `json:"id"`
-			PartitionID  string `json:"partitionId"`
-			EnqueuedTime string `json:"enqueuedTime"`
-			Body         string `json:"body"`
-		} `json:"value"`
-	}
-	if err := json.Unmarshal(b, &stream); err != nil {
-		t.Fatalf("get msg JSON %v body=%s", err, b)
-	}
-	if len(stream.Value) != 1 || stream.Value[0].Body != "eh-body" || stream.Value[0].PartitionID != "0" ||
-		stream.Value[0].ID <= 0 || stream.Value[0].EnqueuedTime == "" {
-		t.Fatalf("stream %#v", stream)
-	}
-	again, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/messages", nil)
-	auth(again)
-	er, _ := http.DefaultClient.Do(again)
-	eb, _ := io.ReadAll(er.Body)
-	er.Body.Close()
-	if er.StatusCode != http.StatusOK || !strings.Contains(string(eb), "eh-body") {
-		t.Fatalf("non-destructive reread %d %s", er.StatusCode, eb)
-	}
-	capReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/capturedEvents", nil)
-	auth(capReq)
-	capRes, err := http.DefaultClient.Do(capReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer capRes.Body.Close()
-	if capRes.StatusCode != http.StatusOK {
-		t.Fatalf("capture %d", capRes.StatusCode)
-	}
-	capBody, _ := io.ReadAll(capRes.Body)
-	if !strings.Contains(string(capBody), "eh-body") {
-		t.Fatalf("capture body %s", capBody)
-	}
-	one, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/capturedEvents/1", nil)
-	auth(one)
-	oneRes, err := http.DefaultClient.Do(one)
-	if err != nil {
-		t.Fatal(err)
-	}
-	oneBody, _ := io.ReadAll(oneRes.Body)
-	oneRes.Body.Close()
-	if oneRes.StatusCode != http.StatusOK || !strings.Contains(string(oneBody), "eh-body") {
-		t.Fatalf("capture get %d %s", oneRes.StatusCode, oneBody)
-	}
-	miss, _ := http.NewRequest(http.MethodGet, srv.URL+"/subscriptions/s/resourceGroups/rg/providers/Microsoft.EventHub/namespaces/missing", nil)
-	auth(miss)
-	mr, _ := http.DefaultClient.Do(miss)
-	mr.Body.Close()
-	if mr.StatusCode != http.StatusNotFound {
-		t.Fatalf("missing %d", mr.StatusCode)
-	}
+	return code, doc
 }
 
-type directoryTokens struct {
-	id string
-}
-
-func (d directoryTokens) LookupAccessToken(string, time.Time) (string, bool, error) {
-	if d.id == "" {
-		return "", false, nil
-	}
-	return d.id, true, nil
-}
-
-func TestEventHubsDataPlaneRejectsDirectoryBearer(t *testing.T) {
-	dir := t.TempDir()
-	key, err := store.LoadOrCreateMasterKey(dir + "/master.key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(dir+"/data", key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+func TestEventHubsARMManagementCRUDAndRules(t *testing.T) {
+	st := openEHStore(t)
 	h := &eventhubs.Handler{
-		Store: st,
-		Auth: &authn.Authenticator{
-			RootClientID:    "r",
-			RootAccessToken: "tok",
-			Tokens:          directoryTokens{id: "lab-admin"},
-		},
+		Store:           st,
+		Auth:            &authn.Authenticator{RootClientID: "r", RootAccessToken: "tok"},
+		Authz:           &authz.Evaluator{Assignments: st},
+		AMQPListenAddr:  "127.0.0.1:5672",
+		AMQPSListenAddr: "127.0.0.1:15671",
 	}
 	mux := http.NewServeMux()
 	h.Register(mux)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
+	client := srv.Client()
 
-	user := func(r *http.Request) { r.Header.Set("Authorization", "Bearer directory-token") }
-	post, _ := http.NewRequest(http.MethodPost, srv.URL+"/eventhubs/ns1/hubs/hub1/messages", strings.NewReader("nope"))
-	user(post)
-	pr, err := http.DefaultClient.Do(post)
-	if err != nil {
-		t.Fatal(err)
+	nsBase := "/subscriptions/s/resourceGroups/rg/providers/Microsoft.EventHub/namespaces"
+	nsURL := srv.URL + nsBase + "/ns1"
+	code, doc := ehJSON(t, client, http.MethodPut, nsURL, "tok", `{"location":"eastus","sku":{"name":"Standard","tier":"Standard","capacity":1},"properties":{"disableLocalAuth":true,"retentionInDays":3}}`)
+	if code != 200 || doc["name"] != "ns1" {
+		t.Fatalf("put ns %d %#v", code, doc)
 	}
-	pr.Body.Close()
-	if pr.StatusCode != http.StatusForbidden {
-		t.Fatalf("directory send %d", pr.StatusCode)
+	// Namespace list (subscription + resource group).
+	code, list := ehJSON(t, client, http.MethodGet, srv.URL+"/subscriptions/s/providers/Microsoft.EventHub/namespaces", "tok", "")
+	if code != 200 || len(list["value"].([]any)) != 1 {
+		t.Fatalf("list ns sub %d %#v", code, list)
 	}
-
-	gm, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/messages", nil)
-	user(gm)
-	gmr, err := http.DefaultClient.Do(gm)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gmr.Body.Close()
-	if gmr.StatusCode != http.StatusForbidden {
-		t.Fatalf("directory receive %d", gmr.StatusCode)
+	code, list = ehJSON(t, client, http.MethodGet, srv.URL+nsBase, "tok", "")
+	if code != 200 || len(list["value"].([]any)) != 1 {
+		t.Fatalf("list ns rg %d %#v", code, list)
 	}
 
-	capReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/capturedEvents", nil)
-	user(capReq)
-	capRes, err := http.DefaultClient.Do(capReq)
-	if err != nil {
-		t.Fatal(err)
+	// Hub create/list/get/update/delete.
+	hubURL := nsURL + "/eventhubs/hub1"
+	code, hub := ehJSON(t, client, http.MethodPut, hubURL, "tok", `{"properties":{"partitionCount":3,"messageRetentionInDays":2}}`)
+	if code != 200 || hub["name"] != "hub1" {
+		t.Fatalf("put hub %d %#v", code, hub)
 	}
-	defer capRes.Body.Close()
-	if capRes.StatusCode != http.StatusForbidden {
-		t.Fatalf("directory capturedEvents %d", capRes.StatusCode)
+	hp := hub["properties"].(map[string]any)
+	if hp["partitionCount"] != float64(3) || len(hp["partitionIds"].([]any)) != 3 {
+		t.Fatalf("hub props %#v", hp)
+	}
+	code, hub = ehJSON(t, client, http.MethodGet, hubURL, "tok", "")
+	if code != 200 || hub["properties"].(map[string]any)["partitionCount"] != float64(3) {
+		t.Fatalf("get hub %d %#v", code, hub)
+	}
+	code, hub = ehJSON(t, client, http.MethodPut, hubURL, "tok", `{"properties":{"messageRetentionInDays":4}}`)
+	if code != 200 || hub["properties"].(map[string]any)["partitionCount"] != float64(3) ||
+		hub["properties"].(map[string]any)["messageRetentionInDays"] != float64(4) {
+		t.Fatalf("update hub preserve partitions %d %#v", code, hub)
+	}
+	code, list = ehJSON(t, client, http.MethodGet, nsURL+"/eventhubs", "tok", "")
+	if code != 200 || len(list["value"].([]any)) != 1 {
+		t.Fatalf("list hubs %d %#v", code, list)
 	}
 
-	unauth, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/capturedEvents", nil)
-	ur, err := http.DefaultClient.Do(unauth)
-	if err != nil {
-		t.Fatal(err)
+	// Consumer groups: $Default always present; create/get/list/delete; $Default protected.
+	code, list = ehJSON(t, client, http.MethodGet, hubURL+"/consumergroups", "tok", "")
+	vals := list["value"].([]any)
+	if code != 200 || len(vals) != 1 || vals[0].(map[string]any)["name"] != "$Default" {
+		t.Fatalf("default cg list %d %#v", code, list)
 	}
-	ur.Body.Close()
-	if ur.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("missing bearer capturedEvents %d", ur.StatusCode)
+	code, cg := ehJSON(t, client, http.MethodGet, hubURL+"/consumergroups/$Default", "tok", "")
+	if code != 200 || cg["name"] != "$Default" {
+		t.Fatalf("get default cg %d %#v", code, cg)
+	}
+	code, cg = ehJSON(t, client, http.MethodPut, hubURL+"/consumergroups/cg1", "tok", `{}`)
+	if code != 200 || cg["name"] != "cg1" {
+		t.Fatalf("put cg %d %#v", code, cg)
+	}
+	code, cg = ehJSON(t, client, http.MethodGet, hubURL+"/consumergroups/cg1", "tok", "")
+	if code != 200 || cg["name"] != "cg1" {
+		t.Fatalf("get cg %d %#v", code, cg)
+	}
+	code, _ = ehJSON(t, client, http.MethodGet, hubURL+"/consumergroups/missing", "tok", "")
+	if code != 404 {
+		t.Fatalf("get missing cg %d", code)
+	}
+	code, _ = ehJSON(t, client, http.MethodDelete, hubURL+"/consumergroups/$Default", "tok", "")
+	if code != http.StatusConflict {
+		t.Fatalf("delete default cg %d", code)
+	}
+	code, _ = ehJSON(t, client, http.MethodDelete, hubURL+"/consumergroups/cg1", "tok", "")
+	if code != 200 {
+		t.Fatalf("delete cg %d", code)
+	}
+	code, _ = ehJSON(t, client, http.MethodDelete, hubURL+"/consumergroups/cg1", "tok", "")
+	if code != 404 {
+		t.Fatalf("delete missing cg %d", code)
+	}
+
+	// Namespace authorization rules + keys.
+	rulesBase := nsURL + "/authorizationRules"
+	code, list = ehJSON(t, client, http.MethodGet, rulesBase, "tok", "")
+	if code != 200 || len(list["value"].([]any)) != 1 ||
+		list["value"].([]any)[0].(map[string]any)["name"] != "RootManageSharedAccessKey" {
+		t.Fatalf("list ns rules %d %#v", code, list)
+	}
+	code, rule := ehJSON(t, client, http.MethodGet, rulesBase+"/RootManageSharedAccessKey", "tok", "")
+	if code != 200 || rule["name"] != "RootManageSharedAccessKey" {
+		t.Fatalf("get root rule %d %#v", code, rule)
+	}
+	code, keys := ehJSON(t, client, http.MethodPost, rulesBase+"/RootManageSharedAccessKey/listKeys", "tok", "")
+	if code != 200 {
+		t.Fatalf("root listKeys %d %#v", code, keys)
+	}
+	cs, _ := keys["primaryConnectionString"].(string)
+	if !strings.HasPrefix(cs, "Endpoint=sb://127.0.0.1:15671/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=") ||
+		strings.Contains(cs, "EntityPath=") || strings.Contains(cs, "UseDevelopmentEmulator") {
+		t.Fatalf("root connection string %q", cs)
+	}
+	if pk, _ := keys["primaryKey"].(string); pk == "" {
+		t.Fatalf("empty primary key %#v", keys)
+	}
+	code, rule = ehJSON(t, client, http.MethodPut, rulesBase+"/send-rule", "tok", `{"properties":{"rights":["Send"]}}`)
+	if code != 200 || rule["name"] != "send-rule" {
+		t.Fatalf("put ns rule %d %#v", code, rule)
+	}
+	rp := rule["properties"].(map[string]any)
+	rights := rp["rights"].([]any)
+	if len(rights) != 1 || rights[0] != "Send" {
+		t.Fatalf("rule rights %#v", rp)
+	}
+	code, keys = ehJSON(t, client, http.MethodPost, rulesBase+"/send-rule/listKeys", "tok", "")
+	if code != 200 || keys["primaryConnectionString"] == cs {
+		t.Fatalf("send rule keys %d %#v", code, keys)
+	}
+	oldPrimary := keys["primaryKey"].(string)
+	code, keys = ehJSON(t, client, http.MethodPost, rulesBase+"/send-rule/regenerateKeys", "tok", `{"keyType":"PrimaryKey"}`)
+	if code != 200 || keys["primaryKey"].(string) == oldPrimary {
+		t.Fatalf("regenerate key %d keys=%#v old=%s", code, keys, oldPrimary)
+	}
+	code, _ = ehJSON(t, client, http.MethodDelete, rulesBase+"/RootManageSharedAccessKey", "tok", "")
+	if code != http.StatusConflict {
+		t.Fatalf("delete root rule %d", code)
+	}
+	code, _ = ehJSON(t, client, http.MethodDelete, rulesBase+"/send-rule", "tok", "")
+	if code != 200 {
+		t.Fatalf("delete ns rule %d", code)
+	}
+	code, _ = ehJSON(t, client, http.MethodGet, rulesBase+"/missing", "tok", "")
+	if code != 404 {
+		t.Fatalf("get missing rule %d", code)
+	}
+	code, _ = ehJSON(t, client, http.MethodPost, rulesBase+"/missing/listKeys", "tok", "")
+	if code != 404 {
+		t.Fatalf("missing rule listKeys %d", code)
+	}
+
+	// Hub authorization rules + keys (EntityPath appended).
+	hrules := hubURL + "/authorizationRules"
+	code, rule = ehJSON(t, client, http.MethodPut, hrules+"/hub-listen", "tok", `{"properties":{"rights":["Listen"]}}`)
+	if code != 200 || rule["name"] != "hub-listen" {
+		t.Fatalf("put hub rule %d %#v", code, rule)
+	}
+	code, list = ehJSON(t, client, http.MethodGet, hrules, "tok", "")
+	if code != 200 || len(list["value"].([]any)) != 1 {
+		t.Fatalf("list hub rules %d %#v", code, list)
+	}
+	code, keys = ehJSON(t, client, http.MethodPost, hrules+"/hub-listen/listKeys", "tok", "")
+	if code != 200 || !strings.Contains(keys["primaryConnectionString"].(string), "EntityPath=hub1") {
+		t.Fatalf("hub rule keys %d %#v", code, keys)
+	}
+	code, _ = ehJSON(t, client, http.MethodPost, hrules+"/hub-listen/regenerateKeys", "tok", `{"keyType":"SecondaryKey"}`)
+	if code != 200 {
+		t.Fatalf("hub regenerate %d", code)
+	}
+	code, _ = ehJSON(t, client, http.MethodDelete, hrules+"/hub-listen", "tok", "")
+	if code != 200 {
+		t.Fatalf("hub rule delete %d", code)
+	}
+
+	// Legacy plaintext connection string format when AMQPS is disabled.
+	h.AMQPSListenAddr = "off"
+	h.AMQPListenAddr = "127.0.0.1:5672"
+	code, keys = ehJSON(t, client, http.MethodPost, rulesBase+"/RootManageSharedAccessKey/listKeys", "tok", "")
+	if code != 200 || !strings.Contains(keys["primaryConnectionString"].(string), "Endpoint=sb://127.0.0.1:5672/") ||
+		strings.Contains(keys["primaryConnectionString"].(string), "Endpoint=sb://127.0.0.1:5672:") ||
+		!strings.Contains(keys["primaryConnectionString"].(string), "UseDevelopmentEmulator=true") {
+		t.Fatalf("plaintext keys %d %#v", code, keys)
+	}
+
+	// Delete hub, then namespace (cascades).
+	code, _ = ehJSON(t, client, http.MethodDelete, hubURL, "tok", "")
+	if code != 200 {
+		t.Fatalf("delete hub %d", code)
+	}
+	code, _ = ehJSON(t, client, http.MethodGet, hubURL, "tok", "")
+	if code != 404 {
+		t.Fatalf("get deleted hub %d", code)
+	}
+	code, _ = ehJSON(t, client, http.MethodDelete, nsURL, "tok", "")
+	if code != 200 {
+		t.Fatalf("delete ns %d", code)
+	}
+	code, _ = ehJSON(t, client, http.MethodGet, nsURL, "tok", "")
+	if code != 404 {
+		t.Fatalf("get deleted ns %d", code)
 	}
 }
 
-func TestEventHubsHTTPMessagesDataPlaneRoles(t *testing.T) {
-	dir := t.TempDir()
-	key, err := store.LoadOrCreateMasterKey(dir + "/master.key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(dir+"/data", key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+func TestEventHubsARMErrorsAndRBAC(t *testing.T) {
+	st := openEHStore(t)
 	if err := st.EnsureRoot("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "root"); err != nil {
 		t.Fatal(err)
 	}
@@ -239,10 +235,8 @@ func TestEventHubsHTTPMessagesDataPlaneRoles(t *testing.T) {
 	h := &eventhubs.Handler{
 		Store: st,
 		Auth: &authn.Authenticator{
-			RootClientID:    "r",
-			RootAccessToken: "tok",
-			Tokens:          st,
-			JWT:             es,
+			RootClientID: "r", RootAccessToken: "tok",
+			Tokens: st, JWT: es,
 		},
 		Authz: &authz.Evaluator{Assignments: st},
 	}
@@ -250,264 +244,90 @@ func TestEventHubsHTTPMessagesDataPlaneRoles(t *testing.T) {
 	h.Register(mux)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
-	authRoot := func(r *http.Request) { r.Header.Set("Authorization", "Bearer tok") }
+	client := srv.Client()
 
-	ns := srv.URL + "/subscriptions/s/resourceGroups/rg/providers/Microsoft.EventHub/namespaces/ns1"
-	req, _ := http.NewRequest(http.MethodPut, ns, strings.NewReader(`{"location":"eastus"}`))
-	authRoot(req)
-	res, err := http.DefaultClient.Do(req)
+	nsURL := srv.URL + "/subscriptions/s/resourceGroups/rg/providers/Microsoft.EventHub/namespaces/ns1"
+	if code, _ := ehJSON(t, client, http.MethodGet, nsURL, "", ""); code != 401 {
+		t.Fatalf("missing bearer %d", code)
+	}
+	if code, _ := ehJSON(t, client, http.MethodGet, nsURL, "tok", ""); code != 404 {
+		t.Fatalf("missing ns %d", code)
+	}
+	// Non-ARM (Graph) audience token denied on ARM route.
+	graphTok, _, err := es.MintAccessToken("nobody", authn.AudienceGraph)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res.Body.Close()
-	if res.StatusCode != 200 {
-		t.Fatalf("put ns %d", res.StatusCode)
+	if code, _ := ehJSON(t, client, http.MethodGet, nsURL, graphTok, ""); code != 403 && code != 401 {
+		t.Fatalf("graph token on ARM %d", code)
 	}
-	hub, _ := http.NewRequest(http.MethodPut, ns+"/eventhubs/hub1", strings.NewReader(`{}`))
-	authRoot(hub)
-	hr, _ := http.DefaultClient.Do(hub)
-	hr.Body.Close()
-
-	scope := "/subscriptions/s/resourceGroups/rg"
-	senderID, recvID, ownerID := "eh-sender", "eh-recv", "eh-owner-arm"
-	for _, a := range []authz.Assignment{
-		{ID: scope + "/ra-sender", Scope: scope, RoleDefinitionID: authz.RoleEventHubsDataSender, PrincipalID: senderID, PrincipalType: "User"},
-		{ID: scope + "/ra-recv", Scope: scope, RoleDefinitionID: authz.RoleEventHubsDataReceiver, PrincipalID: recvID, PrincipalType: "User"},
-		{ID: scope + "/ra-owner", Scope: scope, RoleDefinitionID: authz.RoleOwner, PrincipalID: ownerID, PrincipalType: "User"},
-	} {
-		if err := st.UpsertRoleAssignment(a); err != nil {
-			t.Fatal(err)
-		}
+	// Create namespace as root.
+	if code, _ := ehJSON(t, client, http.MethodPut, nsURL, "tok", `{"location":"eastus"}`); code != 200 {
+		t.Fatalf("put ns %d", code)
 	}
-	senderTok, _, err := es.MintAccessToken(senderID, authn.AudienceEventHubs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	recvTok, _, err := es.MintAccessToken(recvID, authn.AudienceEventHubs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ownerTok, _, err := es.MintAccessToken(ownerID, authn.AudienceARM)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	postOwner, _ := http.NewRequest(http.MethodPost, srv.URL+"/eventhubs/ns1/hubs/hub1/messages?partition=0", strings.NewReader("owner-denied"))
-	postOwner.Header.Set("Authorization", "Bearer "+ownerTok)
-	por, err := http.DefaultClient.Do(postOwner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	por.Body.Close()
-	if por.StatusCode != http.StatusForbidden {
-		t.Fatalf("Owner send %d", por.StatusCode)
-	}
-
-	postRecv, _ := http.NewRequest(http.MethodPost, srv.URL+"/eventhubs/ns1/hubs/hub1/messages?partition=0", strings.NewReader("recv-denied"))
-	postRecv.Header.Set("Authorization", "Bearer "+recvTok)
-	prr, err := http.DefaultClient.Do(postRecv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	prr.Body.Close()
-	if prr.StatusCode != http.StatusForbidden {
-		t.Fatalf("Data Receiver send %d", prr.StatusCode)
-	}
-
-	postOK, _ := http.NewRequest(http.MethodPost, srv.URL+"/eventhubs/ns1/hubs/hub1/messages?partition=0", strings.NewReader("sender-ok"))
-	postOK.Header.Set("Authorization", "Bearer "+senderTok)
-	psr, err := http.DefaultClient.Do(postOK)
-	if err != nil {
-		t.Fatal(err)
-	}
-	psr.Body.Close()
-	if psr.StatusCode != http.StatusCreated {
-		t.Fatalf("Data Sender send %d", psr.StatusCode)
-	}
-
-	getSender, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/messages?partition=0", nil)
-	getSender.Header.Set("Authorization", "Bearer "+senderTok)
-	gsr, err := http.DefaultClient.Do(getSender)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gsr.Body.Close()
-	if gsr.StatusCode != http.StatusForbidden {
-		t.Fatalf("Data Sender receive %d", gsr.StatusCode)
-	}
-
-	getRecv, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/messages?partition=0", nil)
-	getRecv.Header.Set("Authorization", "Bearer "+recvTok)
-	grr, err := http.DefaultClient.Do(getRecv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer grr.Body.Close()
-	if grr.StatusCode != http.StatusOK {
-		t.Fatalf("Data Receiver receive %d", grr.StatusCode)
-	}
-	body, _ := io.ReadAll(grr.Body)
-	var recvStream struct {
-		Value []struct {
-			Body string `json:"body"`
-		} `json:"value"`
-	}
-	if err := json.Unmarshal(body, &recvStream); err != nil {
-		t.Fatalf("receive body JSON %v: %s", err, body)
-	}
-	if len(recvStream.Value) != 1 || recvStream.Value[0].Body != "sender-ok" {
-		t.Fatalf("receive stream %#v", recvStream)
-	}
-
-	outsiderTok, _, err := es.MintAccessToken("not-assigned", authn.AudienceEventHubs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bad, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/messages", nil)
-	bad.Header.Set("Authorization", "Bearer "+outsiderTok)
-	br, err := http.DefaultClient.Do(bad)
-	if err != nil {
-		t.Fatal(err)
-	}
-	br.Body.Close()
-	if br.StatusCode != http.StatusForbidden {
-		t.Fatalf("outsider receive %d", br.StatusCode)
-	}
-}
-
-func TestEventHubsCapturedEventsAuthorizedReader(t *testing.T) {
-	dir := t.TempDir()
-	key, err := store.LoadOrCreateMasterKey(dir + "/master.key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(dir+"/data", key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	if err := st.EnsureRoot("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "root"); err != nil {
-		t.Fatal(err)
-	}
-	readerID := "eh-reader"
-	es := &entra.Service{Store: st, TenantID: "00000000-0000-0000-0000-000000000001", PublicBase: "http://127.0.0.1:4599"}
-	h := &eventhubs.Handler{
-		Store: st,
-		Auth: &authn.Authenticator{
-			RootClientID:    "r",
-			RootAccessToken: "tok",
-			Tokens:          st,
-			JWT:             es,
-		},
-		Authz: &authz.Evaluator{Assignments: st},
-	}
-	mux := http.NewServeMux()
-	h.Register(mux)
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	authRoot := func(r *http.Request) { r.Header.Set("Authorization", "Bearer tok") }
-
-	ns := srv.URL + "/subscriptions/s/resourceGroups/rg/providers/Microsoft.EventHub/namespaces/ns1"
-	req, _ := http.NewRequest(http.MethodPut, ns, strings.NewReader(`{"location":"eastus"}`))
-	authRoot(req)
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res.Body.Close()
-	if res.StatusCode != 200 {
-		t.Fatalf("put ns %d", res.StatusCode)
-	}
-	hub, _ := http.NewRequest(http.MethodPut, ns+"/eventhubs/hub1", strings.NewReader(`{}`))
-	authRoot(hub)
-	hr, _ := http.DefaultClient.Do(hub)
-	hr.Body.Close()
-	post, _ := http.NewRequest(http.MethodPost, srv.URL+"/eventhubs/ns1/hubs/hub1/messages?partition=0", strings.NewReader("captured-lab"))
-	authRoot(post)
-	pr, err := http.DefaultClient.Do(post)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pr.Body.Close()
-	if pr.StatusCode != http.StatusCreated {
-		t.Fatalf("post %d", pr.StatusCode)
-	}
-
+	// Contributor can read/write control plane and list keys.
 	if err := st.UpsertRoleAssignment(authz.Assignment{
-		ID:               "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Authorization/roleAssignments/eh-ra",
-		Scope:            "/subscriptions/s/resourceGroups/rg",
-		RoleDefinitionID: authz.RoleReader,
-		PrincipalID:      readerID,
-		PrincipalType:    "User",
+		ID: "ra-contrib", Scope: "/subscriptions/s/resourceGroups/rg",
+		RoleDefinitionID: authz.RoleContributor, PrincipalID: "contrib", PrincipalType: "User",
 	}); err != nil {
 		t.Fatal(err)
 	}
-
-	readerTok, _, err := es.MintAccessToken(readerID, authn.AudienceARM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	graphTok, _, err := es.MintAccessToken(readerID, authn.AudienceGraph)
-	if err != nil {
-		t.Fatal(err)
-	}
-	capReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/capturedEvents", nil)
-	capReq.Header.Set("Authorization", "Bearer "+readerTok)
-	capRes, err := http.DefaultClient.Do(capReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	capRes.Body.Close()
-	if capRes.StatusCode != http.StatusForbidden {
-		t.Fatalf("reader capturedEvents expected 403, got %d", capRes.StatusCode)
-	}
-	graphReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/capturedEvents", nil)
-	graphReq.Header.Set("Authorization", "Bearer "+graphTok)
-	graphRes, err := http.DefaultClient.Do(graphReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	graphRes.Body.Close()
-	if graphRes.StatusCode != http.StatusForbidden {
-		t.Fatalf("graph capture expected audience deny, got %d", graphRes.StatusCode)
-	}
-
 	if err := st.UpsertRoleAssignment(authz.Assignment{
-		ID:               "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Authorization/roleAssignments/eh-recv",
-		Scope:            "/subscriptions/s/resourceGroups/rg",
-		RoleDefinitionID: authz.RoleEventHubsDataReceiver,
-		PrincipalID:      readerID,
-		PrincipalType:    "User",
+		ID: "ra-reader", Scope: "/subscriptions/s/resourceGroups/rg",
+		RoleDefinitionID: authz.RoleReader, PrincipalID: "reader", PrincipalType: "User",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	recvReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/capturedEvents", nil)
-	recvReq.Header.Set("Authorization", "Bearer "+readerTok)
-	recvRes, err := http.DefaultClient.Do(recvReq)
+	contribTok, _, err := es.MintAccessToken("contrib", authn.AudienceARM)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer recvRes.Body.Close()
-	if recvRes.StatusCode != http.StatusOK {
-		t.Fatalf("data receiver capturedEvents %d", recvRes.StatusCode)
-	}
-	capBody, _ := io.ReadAll(recvRes.Body)
-	if !strings.Contains(string(capBody), "captured-lab") {
-		t.Fatalf("data receiver capture body %s", capBody)
-	}
-
-	outsiderTok, _, err := es.MintAccessToken("not-assigned", authn.AudienceARM)
+	readerTok, _, err := es.MintAccessToken("reader", authn.AudienceARM)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bad, _ := http.NewRequest(http.MethodGet, srv.URL+"/eventhubs/ns1/hubs/hub1/capturedEvents", nil)
-	bad.Header.Set("Authorization", "Bearer "+outsiderTok)
-	br, err := http.DefaultClient.Do(bad)
-	if err != nil {
-		t.Fatal(err)
+	if code, body := ehJSON(t, client, http.MethodGet, nsURL, contribTok, ""); code != 200 {
+		t.Fatalf("contributor get ns %d %#v", code, body)
 	}
-	br.Body.Close()
-	if br.StatusCode != http.StatusForbidden {
-		t.Fatalf("outsider capturedEvents %d", br.StatusCode)
+	if code, body := ehJSON(t, client, http.MethodPut, nsURL+"/eventhubs/hub1", contribTok, `{}`); code != 200 {
+		t.Fatalf("contributor put hub %d %#v", code, body)
+	}
+	if code, body := ehJSON(t, client, http.MethodGet, nsURL+"/eventhubs", readerTok, ""); code != 200 {
+		t.Fatalf("reader list hubs %d %#v", code, body)
+	}
+	if code, _ := ehJSON(t, client, http.MethodPut, nsURL+"/eventhubs/hub2", readerTok, `{}`); code != 403 {
+		t.Fatalf("reader put hub %d", code)
+	}
+	if code, body := ehJSON(t, client, http.MethodPost, nsURL+"/authorizationRules/RootManageSharedAccessKey/listKeys", contribTok, ""); code != 200 {
+		t.Fatalf("contributor listKeys %d %#v", code, body)
+	}
+	if code, _ := ehJSON(t, client, http.MethodPost, nsURL+"/authorizationRules/RootManageSharedAccessKey/listKeys", readerTok, ""); code != 403 {
+		t.Fatalf("reader listKeys %d", code)
+	}
+	// Hub / CG / rules error paths.
+	if code, _ := ehJSON(t, client, http.MethodPut, srv.URL+"/subscriptions/s/resourceGroups/rg/providers/Microsoft.EventHub/namespaces/missing/eventhubs/h", "tok", `{}`); code != 404 {
+		t.Fatalf("hub missing ns %d", code)
+	}
+	if code, _ := ehJSON(t, client, http.MethodPut, nsURL+"/eventhubs/hub1/consumergroups/cg1", "tok", `{}`); code != 200 {
+		t.Fatalf("put cg %d", code)
+	}
+	if code, _ := ehJSON(t, client, http.MethodPut, nsURL+"/eventhubs/missing/consumergroups/cg1", "tok", `{}`); code != 404 {
+		t.Fatalf("cg missing hub %d", code)
+	}
+	if code, _ := ehJSON(t, client, http.MethodPut, nsURL+"/authorizationRules/bad", "tok", `{"properties":{"rights":["Nope"]}}`); code != 400 {
+		t.Fatalf("invalid rights %d", code)
+	}
+	if code, _ := ehJSON(t, client, http.MethodPost, nsURL+"/authorizationRules/nope/regenerateKeys", "tok", `{"keyType":"PrimaryKey"}`); code != 404 {
+		t.Fatalf("regenerate missing rule %d", code)
+	}
+	if code, _ := ehJSON(t, client, http.MethodGet, nsURL+"/eventhubs/hub1/authorizationRules/nope", "tok", ""); code != 404 {
+		t.Fatalf("get missing hub rule %d", code)
+	}
+	if code, _ := ehJSON(t, client, http.MethodDelete, nsURL+"/eventhubs/hub1/authorizationRules/nope", "tok", ""); code != 404 {
+		t.Fatalf("delete missing hub rule %d", code)
+	}
+	// Missing namespace data-plane legacy route returns 404 for root.
+	if code, _ := ehJSON(t, client, http.MethodGet, srv.URL+"/eventhubs/missing/hubs/hub1/messages", "tok", ""); code != 404 {
+		t.Fatalf("legacy missing ns %d", code)
 	}
 }

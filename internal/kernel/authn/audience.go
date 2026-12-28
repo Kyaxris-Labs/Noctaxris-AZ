@@ -1,6 +1,9 @@
 package authn
 
-import "strings"
+import (
+	"net/url"
+	"strings"
+)
 
 const (
 	// AudienceGraph is the Microsoft Graph resource.
@@ -42,6 +45,12 @@ const (
 // NormalizeAudience trims space and a trailing slash for resource comparison.
 func NormalizeAudience(aud string) string {
 	return strings.TrimRight(strings.TrimSpace(aud), "/")
+}
+
+// IsSupportedAudience reports whether aud names an Azure resource this lab models.
+// It is used to reject tokens minted for arbitrary or issuer-shaped audiences.
+func IsSupportedAudience(aud string) bool {
+	return audienceKind(aud) != ""
 }
 
 func audienceKind(aud string) string {
@@ -117,6 +126,33 @@ func (p Principal) audienceMatchesIssuer() bool {
 	return false
 }
 
+// issuerOrigin returns scheme://host from an Entra token issuer URL.
+func issuerOrigin(iss string) string {
+	u, err := url.Parse(strings.TrimSpace(iss))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}
+
+// isLabGraphAudience reports whether aud is the configured lab origin used as
+// Microsoft Graph resource id for local CLI/PowerShell cloud registration.
+// It is accepted only when the token issuer shares that exact origin.
+func (p Principal) isLabGraphAudience(aud string) bool {
+	origin := issuerOrigin(p.Issuer)
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(aud), "/"))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	if u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return false
+	}
+	return strings.ToLower(u.Scheme)+"://"+strings.ToLower(u.Host) == origin
+}
+
 // AllowsGraph reports whether p may call Microsoft Graph, Azure AD Graph, or directory SOAP.
 // Root skips audience. Non-root tokens must carry only Graph or Azure AD Graph resource audiences.
 // ARM audiences and tokens whose aud equals iss are denied.
@@ -134,9 +170,12 @@ func (p Principal) AllowsGraph() bool {
 	for _, a := range auds {
 		switch audienceKind(a) {
 		case "graph", "aadgraph":
-		default:
-			return false
+			continue
 		}
+		if p.isLabGraphAudience(a) {
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -170,15 +209,12 @@ func (p Principal) AllowsServiceBus() bool {
 	return p.allowsKind("servicebus")
 }
 
-// AllowsEventHubs reports whether p may call Event Hubs data plane (capture theatre).
-// ARM audience is accepted for AAD data-plane theatre. Opaque hashed tokens with no
-// aud (lab directory tokens) are accepted. Graph and other non-Event-Hubs audiences are denied.
+// AllowsEventHubs reports whether p may call Event Hubs data plane.
+// Root bypasses audience checks. Non-root tokens must carry only the standard
+// Event Hubs audience (https://eventhubs.azure.net); ARM, Graph, opaque tokens
+// with no audience, and mixed-audience tokens are denied.
 func (p Principal) AllowsEventHubs() bool {
-	if p.IsRoot || p.AllowsARM() {
-		return true
-	}
-	auds := p.normalizedAudiences()
-	if len(auds) == 0 {
+	if p.IsRoot {
 		return true
 	}
 	return p.allowsKind("eventhubs")

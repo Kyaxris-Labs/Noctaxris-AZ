@@ -81,7 +81,7 @@ func newTopicFixture(t *testing.T, topic string) (*httptest.Server, *store.Store
 		t.Fatal(err)
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated {
 		b, _ := io.ReadAll(res.Body)
 		t.Fatalf("put topic %d: %s", res.StatusCode, b)
 	}
@@ -124,7 +124,7 @@ func putEventSubscriptionResult(t *testing.T, topicURL, name, hookURL string, fi
 func putEventSubscription(t *testing.T, topicURL, name, hookURL string, filter any, includeFilter bool) {
 	t.Helper()
 	code, b := putEventSubscriptionResult(t, topicURL, name, hookURL, filter, includeFilter)
-	if code != http.StatusOK {
+	if code != http.StatusOK && code != http.StatusCreated {
 		t.Fatalf("put subscription %s: %d %s", name, code, b)
 	}
 }

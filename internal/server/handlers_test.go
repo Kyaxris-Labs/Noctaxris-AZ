@@ -189,7 +189,7 @@ func TestNewRegistersMux(t *testing.T) {
 	if v2.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("v2 unauth %d", v2.StatusCode)
 	}
-	if !strings.Contains(v2.Header.Get("WWW-Authenticate"), `service="containerregistry.azure.net"`) {
+	if !strings.Contains(v2.Header.Get("WWW-Authenticate"), `service="127.0.0.1:`) {
 		t.Fatalf("v2 challenge %q", v2.Header.Get("WWW-Authenticate"))
 	}
 }

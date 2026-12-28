@@ -13,12 +13,14 @@ services:
       dockerfile: docker/Dockerfile
     ports:
       - "127.0.0.1:4599:4599"
+      - "127.0.0.1:5671:5671"
       - "127.0.0.1:5672:5672"
     environment:
       NOCTAXRIS_AZ_LISTEN: "0.0.0.0:4599"
+      NOCTAXRIS_AZ_AMQPS_LISTEN: "0.0.0.0:5671"
       NOCTAXRIS_AZ_AMQP_LISTEN: "0.0.0.0:5672"
       # Required for the container binds above. Stock host publish is always
-      # 127.0.0.1:4599 and 127.0.0.1:5672 (AMQP lite).
+      # 127.0.0.1:4599, 127.0.0.1:5671 (AMQPS), and 127.0.0.1:5672 (plaintext).
       NOCTAXRIS_AZ_ALLOW_NONLOOPBACK_LISTEN: "1"
       # TLS on :4599 so Azure CLI / azure-core Bearer clients work (HTTPS required).
       NOCTAXRIS_AZ_TLS_AUTO: "1"

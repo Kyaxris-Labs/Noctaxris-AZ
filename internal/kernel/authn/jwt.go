@@ -11,7 +11,9 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 )
 
-var allowedRS256 = []jose.SignatureAlgorithm{jose.RS256}
+// allowedRSAJWT accepts RS256 lab-issued access tokens and PS256 (RSA-PSS)
+// client assertions emitted by MSAL.NET for certificate credentials.
+var allowedRSAJWT = []jose.SignatureAlgorithm{jose.RS256, jose.PS256}
 
 // JWTVerifier validates lab-issued RS256 access tokens.
 type JWTVerifier interface {
@@ -103,7 +105,8 @@ func EncodeRS256JWT(priv *rsa.PrivateKey, kid string, claims map[string]any) (st
 	return obj.CompactSerialize()
 }
 
-// VerifyRS256JWT verifies signature and exp, returning the claims map.
+// VerifyRS256JWT verifies an RS256 or PS256 signature and exp, returning the
+// claims map. PS256 is needed for MSAL.NET certificate client assertions.
 func VerifyRS256JWT(pub *rsa.PublicKey, token string, now time.Time) (map[string]any, error) {
 	if pub == nil {
 		return nil, fmt.Errorf("nil public key")
@@ -111,7 +114,7 @@ func VerifyRS256JWT(pub *rsa.PublicKey, token string, now time.Time) (map[string
 	if token == "" {
 		return nil, fmt.Errorf("invalid jwt")
 	}
-	jws, err := jose.ParseSigned(token, allowedRS256)
+	jws, err := jose.ParseSigned(token, allowedRSAJWT)
 	if err != nil {
 		return nil, err
 	}

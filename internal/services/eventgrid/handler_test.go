@@ -73,7 +73,7 @@ func TestEventGridTopicSubAndPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated {
 		b, _ := io.ReadAll(res.Body)
 		t.Fatalf("put topic %d: %s", res.StatusCode, b)
 	}
@@ -99,7 +99,7 @@ func TestEventGridTopicSubAndPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sres.Body.Close()
-	if sres.StatusCode != http.StatusOK {
+	if sres.StatusCode != http.StatusOK && sres.StatusCode != http.StatusCreated {
 		b, _ := io.ReadAll(sres.Body)
 		t.Fatalf("put sub %d: %s", sres.StatusCode, b)
 	}

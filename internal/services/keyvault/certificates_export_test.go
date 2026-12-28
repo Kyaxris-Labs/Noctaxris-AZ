@@ -149,6 +149,7 @@ func TestCertificateExportableSecretSignsClientAssertion(t *testing.T) {
 	form := url.Values{
 		"grant_type":            {"client_credentials"},
 		"client_id":             {appID},
+		"scope":                 {"https://vault.azure.net/.default"},
 		"client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
 		"client_assertion":      {assertion},
 	}.Encode()

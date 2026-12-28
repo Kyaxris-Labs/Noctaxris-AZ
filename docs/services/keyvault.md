@@ -16,6 +16,8 @@ ARM vault CRUD lite plus data-plane secrets and keys with sealed storage.
 
 Bearer required on data plane (WWW-Authenticate on 401). Data plane resource / token `aud` is `https://vault.azure.net` (not ARM or Graph `aud`).
 
+Data-plane routes accept `api-version` values `7.0`, `7.1`, `7.2`, `7.3`, `7.4`, `7.5`, `7.6`, `2016-10-01`, and `2026-04-01` (the default used by `azure-keyvault-secrets` 4.12). Requests that omit `api-version` keep working for lab clients; an unsupported value returns HTTP 400 `BadParameter` on secret, key, and certificate routes, including certificate set and key encrypt/decrypt.
+
 ## Authz
 
 - ARM vault CRUD: token `aud` must be `https://management.azure.com` or `https://management.core.windows.net` (Graph `aud` is HTTP 403 `InvalidAuthenticationTokenAudience`). Root Bearer skips audience.
@@ -36,7 +38,7 @@ Bearer required on data plane (WWW-Authenticate on 401). Data plane resource / t
 - HSM, managed HSM
 - Soft-delete retention timers / purge protection delays
 - Access policies vs RBAC dual mode beyond lab Bearer
-- Full Key Vault REST version matrix
+- Full Key Vault REST version matrix beyond the documented data-plane versions above
 
 ## Emulator limits
 

@@ -24,16 +24,37 @@ func (s *Service) labOIDCIssuer() string {
 	return s.labOIDCIssuerAt(s.base())
 }
 
+func (s *Service) pinnedLabOIDCIssuer() string {
+	if s == nil {
+		return ""
+	}
+	if normalized, ok := config.NormalizeLabOIDCIssuer(s.LabOIDCIssuer); ok {
+		return normalized
+	}
+	return ""
+}
+
+func (s *Service) labOIDCIssuerPath() string {
+	if pinned := s.pinnedLabOIDCIssuer(); pinned != "" {
+		if path, ok := config.LabOIDCIssuerPath(pinned); ok {
+			return path
+		}
+	}
+	if s.StripProduct {
+		return "/_lab/oidc-lab"
+	}
+	return "/_noctaxris-az/oidc-lab"
+}
+
 func (s *Service) labOIDCIssuerAt(origin string) string {
+	if pinned := s.pinnedLabOIDCIssuer(); pinned != "" {
+		return pinned
+	}
 	origin = strings.TrimRight(strings.TrimSpace(origin), "/")
 	if origin == "" {
 		origin = s.base()
 	}
-	pref := "/_noctaxris-az/oidc-lab"
-	if s.StripProduct {
-		pref = "/_lab/oidc-lab"
-	}
-	return origin + pref
+	return origin + s.labOIDCIssuerPath()
 }
 
 func (s *Service) isLabOIDCIssuer(iss string) bool {

@@ -256,6 +256,7 @@ func applySAS(r *http.Request, accountKey, sp, se string) {
 	q := r.URL.Query()
 	q.Set("sp", sp)
 	q.Set("se", se)
+	q.Set("sv", "2020-12-06")
 	r.URL.RawQuery = q.Encode()
 	sts := authn.StorageSASStringToSign(r)
 	raw, err := base64.StdEncoding.DecodeString(accountKey)

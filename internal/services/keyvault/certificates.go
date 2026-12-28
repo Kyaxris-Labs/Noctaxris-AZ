@@ -19,6 +19,9 @@ func (h *Handler) putCertificate(w http.ResponseWriter, r *http.Request) {
 	if !h.requireDataPlaneBearer(w, r, "Microsoft.KeyVault/vaults/certificates/write") {
 		return
 	}
+	if !h.checkDataPlaneVersion(w, r) {
+		return
+	}
 	vault, name := r.PathValue("vault"), r.PathValue("name")
 	var body struct {
 		Value  string         `json:"value"`
@@ -39,7 +42,7 @@ func (h *Handler) putCertificate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		pemBytes = certPEM
-		if _, err := h.Store.PutSecret(vault, name, string(keyPEM)); err != nil {
+		if _, _, err := h.Store.PutSecretWithMeta(vault, name, string(keyPEM), "", "{}"); err != nil {
 			azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 			return
 		}
@@ -47,12 +50,16 @@ func (h *Handler) putCertificate(w http.ResponseWriter, r *http.Request) {
 		pemBytes = []byte("-----BEGIN CERTIFICATE-----\nLAB\n-----END CERTIFICATE-----")
 	}
 	if err := h.Store.PutKeyVaultCertificate(vault, name, "", pemBytes, policyJSON); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		kvError(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
+	version, _, _, _, _ := h.Store.GetKeyVaultCertificate(vault, name)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":  "/keyvault/" + vault + "/certificates/" + name,
-		"cer": string(pemBytes),
+		"id":         h.dataPlaneBase(r, vault) + "/certificates/" + name + "/" + version,
+		"kid":        h.dataPlaneBase(r, vault) + "/keys/" + name + "/" + version,
+		"sid":        h.dataPlaneBase(r, vault) + "/secrets/" + name + "/" + version,
+		"cer":        string(pemBytes),
+		"attributes": map[string]any{"enabled": true},
 	})
 }
 
@@ -60,19 +67,30 @@ func (h *Handler) getCertificate(w http.ResponseWriter, r *http.Request) {
 	if !h.requireDataPlaneBearer(w, r, "Microsoft.KeyVault/vaults/certificates/read") {
 		return
 	}
-	version, pem, _, ok, err := h.Store.GetKeyVaultCertificate(r.PathValue("vault"), r.PathValue("name"))
+	if !h.checkDataPlaneVersion(w, r) {
+		return
+	}
+	vault, name := r.PathValue("vault"), r.PathValue("name")
+	version, pem, _, ok, err := h.Store.GetKeyVaultCertificate(vault, name)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		kvError(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
 	if !ok {
-		http.NotFound(w, r)
+		kvError(w, http.StatusNotFound, "CertificateNotFound", "A certificate with (name/id) "+name+" was not found in this key vault.")
 		return
 	}
+	cerStr := string(pem)
+	// Key Vault returns the public certificate as base64 DER in "cer"; keep
+	// the PEM field as well for lab clients that consume PEM directly.
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":      "/keyvault/" + r.PathValue("vault") + "/certificates/" + r.PathValue("name") + "/" + version,
-		"cer":     string(pem),
-		"version": version,
+		"id":         h.dataPlaneBase(r, vault) + "/certificates/" + name + "/" + version,
+		"kid":        h.dataPlaneBase(r, vault) + "/keys/" + name + "/" + version,
+		"sid":        h.dataPlaneBase(r, vault) + "/secrets/" + name + "/" + version,
+		"cer":        cerStr,
+		"x5t":        nil,
+		"version":    version,
+		"attributes": map[string]any{"enabled": true},
 	})
 }
 

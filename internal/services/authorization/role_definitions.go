@@ -15,6 +15,10 @@ func (s *Service) mountRoleDefinitions(mux *http.ServeMux) {
 	mux.HandleFunc("GET /subscriptions/{subscriptionId}/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}", s.getRoleDefinitionAtSubscription)
 	mux.HandleFunc("PUT /subscriptions/{subscriptionId}/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}", s.putRoleDefinitionAtSubscription)
 	mux.HandleFunc("DELETE /subscriptions/{subscriptionId}/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}", s.deleteRoleDefinitionAtSubscription)
+	mux.HandleFunc("GET /subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/Microsoft.Authorization/roleDefinitions", s.listRoleDefinitionsAtResourceGroup)
+	mux.HandleFunc("GET /subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}", s.getRoleDefinitionAtResourceGroup)
+	mux.HandleFunc("GET /subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/{resourceProvider}/{resourceType}/{resourceName}/providers/Microsoft.Authorization/roleDefinitions", s.listRoleDefinitionsAtResource)
+	mux.HandleFunc("GET /subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/{resourceProvider}/{resourceType}/{resourceName}/providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}", s.getRoleDefinitionAtResource)
 	mux.HandleFunc("GET /providers/Microsoft.Authorization/roleDefinitions", s.listRoleDefinitionsTenant)
 	mux.HandleFunc("GET /providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}", s.getRoleDefinitionTenant)
 	mux.HandleFunc("PUT /providers/Microsoft.Authorization/roleDefinitions/{roleDefinitionId}", s.putRoleDefinitionTenant)
@@ -29,7 +33,7 @@ func (s *Service) listRoleDefinitionsAtSubscription(w http.ResponseWriter, r *ht
 	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/read", "/subscriptions/"+sub); !ok {
 		return
 	}
-	s.writeRoleDefinitionList(w, "/subscriptions/"+sub)
+	s.writeRoleDefinitionList(w, "/subscriptions/"+sub, r.URL.Query().Get("$filter"))
 }
 
 func (s *Service) getRoleDefinitionAtSubscription(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +46,54 @@ func (s *Service) getRoleDefinitionAtSubscription(w http.ResponseWriter, r *http
 	}
 	id := strings.TrimSpace(r.PathValue("roleDefinitionId"))
 	s.writeRoleDefinition(w, "/subscriptions/"+sub, id)
+}
+
+func resourceGroupScope(r *http.Request) string {
+	return "/subscriptions/" + r.PathValue("subscriptionId") + "/resourceGroups/" + r.PathValue("resourceGroupName")
+}
+
+func (s *Service) listRoleDefinitionsAtResourceGroup(w http.ResponseWriter, r *http.Request) {
+	if !requireAPIVersion(w, r) {
+		return
+	}
+	scope := resourceGroupScope(r)
+	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/read", scope); !ok {
+		return
+	}
+	s.writeRoleDefinitionList(w, scope, r.URL.Query().Get("$filter"))
+}
+
+func (s *Service) getRoleDefinitionAtResourceGroup(w http.ResponseWriter, r *http.Request) {
+	if !requireAPIVersion(w, r) {
+		return
+	}
+	scope := resourceGroupScope(r)
+	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/read", scope); !ok {
+		return
+	}
+	s.writeRoleDefinition(w, scope, strings.TrimSpace(r.PathValue("roleDefinitionId")))
+}
+
+func (s *Service) listRoleDefinitionsAtResource(w http.ResponseWriter, r *http.Request) {
+	if !requireAPIVersion(w, r) {
+		return
+	}
+	scope := resourceScope(r)
+	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/read", scope); !ok {
+		return
+	}
+	s.writeRoleDefinitionList(w, scope, r.URL.Query().Get("$filter"))
+}
+
+func (s *Service) getRoleDefinitionAtResource(w http.ResponseWriter, r *http.Request) {
+	if !requireAPIVersion(w, r) {
+		return
+	}
+	scope := resourceScope(r)
+	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/read", scope); !ok {
+		return
+	}
+	s.writeRoleDefinition(w, scope, strings.TrimSpace(r.PathValue("roleDefinitionId")))
 }
 
 func (s *Service) putRoleDefinitionAtSubscription(w http.ResponseWriter, r *http.Request) {
@@ -61,7 +113,7 @@ func (s *Service) listRoleDefinitionsTenant(w http.ResponseWriter, r *http.Reque
 	if _, ok := s.require(w, r, "Microsoft.Authorization/roleDefinitions/read", "/"); !ok {
 		return
 	}
-	s.writeRoleDefinitionList(w, "")
+	s.writeRoleDefinitionList(w, "", r.URL.Query().Get("$filter"))
 }
 
 func (s *Service) getRoleDefinitionTenant(w http.ResponseWriter, r *http.Request) {
@@ -83,13 +135,66 @@ func (s *Service) deleteRoleDefinitionTenant(w http.ResponseWriter, r *http.Requ
 	s.deleteRoleDefinition(w, r, "", "/", r.PathValue("roleDefinitionId"))
 }
 
-func (s *Service) writeRoleDefinitionList(w http.ResponseWriter, scopePrefix string) {
+func (s *Service) writeRoleDefinitionList(w http.ResponseWriter, scopePrefix, filter string) {
 	custom, err := s.Store.ListCustomRoleDefinitions()
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"value": roleDefinitionList(scopePrefix, custom)})
+	list := roleDefinitionList(scopePrefix, custom)
+	roleName, roleType := parseRoleDefinitionFilter(filter)
+	if roleName != "" || roleType != "" {
+		filtered := make([]map[string]any, 0, len(list))
+		for _, item := range list {
+			props, _ := item["properties"].(map[string]any)
+			rn, _ := props["roleName"].(string)
+			typ, _ := props["type"].(string)
+			if roleName != "" && !strings.EqualFold(strings.TrimSpace(rn), roleName) {
+				continue
+			}
+			if roleType != "" && !strings.EqualFold(strings.TrimSpace(typ), roleType) {
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		list = filtered
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"value": list})
+}
+
+func parseRoleDefinitionFilter(filter string) (roleName, roleType string) {
+	filter = strings.TrimSpace(filter)
+	if filter == "" {
+		return "", ""
+	}
+	lower := strings.ToLower(filter)
+	for _, field := range []string{"rolename", "type"} {
+		needle := field + " eq "
+		if i := strings.Index(lower, needle); i >= 0 {
+			value := strings.TrimSpace(filter[i+len(needle):])
+			if strings.HasPrefix(value, "'") || strings.HasPrefix(value, "\"") {
+				quote := value[0:1]
+				value = value[1:]
+				if end := strings.Index(value, quote); end >= 0 {
+					value = value[:end]
+				}
+			} else if end := strings.Index(strings.ToLower(value), " and "); end >= 0 {
+				value = value[:end]
+			}
+			value = strings.TrimSpace(value)
+			if field == "rolename" {
+				roleName = value
+			} else {
+				roleType = value
+			}
+		}
+	}
+	return roleName, roleType
+}
+
+func parseRoleNameFilter(filter string) string {
+	roleName, _ := parseRoleDefinitionFilter(filter)
+	return roleName
 }
 
 func (s *Service) writeRoleDefinition(w http.ResponseWriter, scopePrefix, id string) {

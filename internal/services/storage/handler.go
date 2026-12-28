@@ -29,17 +29,25 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Storage/storageAccounts/{name}", h.getAccount)
 	mux.HandleFunc("POST /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Storage/storageAccounts/{name}/listKeys", h.listKeys)
 
-	mux.HandleFunc("GET /blob/{account}", h.listContainers)
-	mux.HandleFunc("PUT /blob/{account}/{container}", h.putContainer)
-	mux.HandleFunc("GET /blob/{account}/{container}", h.listBlobs)
-	mux.HandleFunc("DELETE /blob/{account}/{container}", h.deleteContainer)
-	mux.HandleFunc("PUT /blob/{account}/{container}/{blob}", h.putBlob)
-	mux.HandleFunc("GET /blob/{account}/{container}/{blob}", h.getBlob)
-	mux.HandleFunc("DELETE /blob/{account}/{container}/{blob}", h.deleteBlob)
+	wrap := h.withStorageHeaders
+	mux.HandleFunc("GET /blob/{account}", wrap(h.listContainers))
+	mux.HandleFunc("GET /blob/{account}/{$}", wrap(h.listContainers))
+	mux.HandleFunc("PUT /blob/{account}/{container}", wrap(h.putContainer))
+	mux.HandleFunc("GET /blob/{account}/{container}", wrap(h.listBlobs))
+	mux.HandleFunc("DELETE /blob/{account}/{container}", wrap(h.deleteContainer))
+	mux.HandleFunc("PUT /blob/{account}/{container}/{blob...}", wrap(h.putBlob))
+	mux.HandleFunc("GET /blob/{account}/{container}/{blob...}", wrap(h.getBlob))
+	mux.HandleFunc("HEAD /blob/{account}/{container}/{blob...}", wrap(h.getBlob))
+	mux.HandleFunc("DELETE /blob/{account}/{container}/{blob...}", wrap(h.deleteBlob))
 
-	mux.HandleFunc("PUT /queue/{account}/{queue}", h.putQueue)
-	mux.HandleFunc("POST /queue/{account}/{queue}", h.postQueueMessage)
-	mux.HandleFunc("GET /queue/{account}/{queue}", h.getQueueMessage)
+	mux.HandleFunc("GET /queue/{account}", wrap(h.listQueues))
+	mux.HandleFunc("GET /queue/{account}/{$}", wrap(h.listQueues))
+	mux.HandleFunc("PUT /queue/{account}/{queue}", wrap(h.putQueue))
+	mux.HandleFunc("DELETE /queue/{account}/{queue}", wrap(h.deleteQueue))
+	mux.HandleFunc("POST /queue/{account}/{queue}", wrap(h.postQueueMessage))
+	mux.HandleFunc("GET /queue/{account}/{queue}", wrap(h.getQueueMessage))
+	mux.HandleFunc("POST /queue/{account}/{queue}/messages", wrap(h.postQueueMessage))
+	mux.HandleFunc("GET /queue/{account}/{queue}/messages", wrap(h.getQueueMessage))
 }
 
 func (h *Handler) putAccount(w http.ResponseWriter, r *http.Request) {
@@ -155,11 +163,12 @@ func (h *Handler) listContainers(w http.ResponseWriter, r *http.Request) {
 	}
 	names, err := h.Store.ListContainers(account)
 	if err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
 	if wantsAzureListXML(r) {
-		writeContainerEnumerationXML(w, serviceEndpoint(r), account, names)
+		prefix := r.URL.Query().Get("prefix")
+		writeContainerEnumerationXML(w, serviceEndpoint(r), account, prefix, names)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"containers": names})
@@ -172,9 +181,12 @@ func (h *Handler) putContainer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.Store.CreateContainer(account, container); err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
+	w.Header().Set("ETag", storageETagForString(account, container))
+	w.Header().Set("Last-Modified", storageTimeNow())
+	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -184,17 +196,44 @@ func (h *Handler) listBlobs(w http.ResponseWriter, r *http.Request) {
 	if !h.authorizeDataPlane(w, r, account) {
 		return
 	}
-	// Azure-style comp=list is accepted; path GET is the list action.
-	_ = r.URL.Query().Get("comp")
-	names, err := h.Store.ListBlobs(account, container)
+	q := r.URL.Query()
+	comp := strings.ToLower(strings.TrimSpace(q.Get("comp")))
+	restype := strings.ToLower(strings.TrimSpace(q.Get("restype")))
+	xmlList := wantsAzureListXML(r)
+	standard := standardStorageClient(r)
+
+	exists, err := h.Store.ContainerExists(account, container)
 	if err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
-	// Default JSON is the path list body. XML when Azure CLI or the SDK asks.
-	if wantsAzureListXML(r) {
-		writeBlobEnumerationXML(w, serviceEndpoint(r), container, names)
+	if !exists && (xmlList || standard) {
+		storageError(w, r, http.StatusNotFound, "ContainerNotFound", "The specified container does not exist.")
 		return
+	}
+	if standard && restype == "container" && comp != "list" {
+		w.Header().Set("ETag", storageETagForString(account, container))
+		w.Header().Set("Last-Modified", storageTimeNow())
+		w.Header().Set("x-ms-lease-status", "unlocked")
+		w.Header().Set("x-ms-lease-state", "available")
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	records, err := h.Store.ListBlobRecords(account, container)
+	if err != nil {
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	if xmlList {
+		prefix := q.Get("prefix")
+		maxResults, _ := strconv.Atoi(strings.TrimSpace(q.Get("maxresults")))
+		writeBlobEnumerationXMLRecords(w, serviceEndpoint(r), container, prefix, maxResults, records)
+		return
+	}
+	names := make([]string, 0, len(records))
+	for _, rec := range records {
+		names = append(names, rec.Name)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"blobs": names})
 }
@@ -206,7 +245,7 @@ func (h *Handler) deleteContainer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.Store.DeleteContainer(account, container); err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
@@ -219,17 +258,23 @@ func (h *Handler) putBlob(w http.ResponseWriter, r *http.Request) {
 	if !h.authorizeDataPlane(w, r, account) {
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+	body, err := readBoundedBody(r, 256<<20)
 	if err != nil {
-		azerrors.StorageError(w, http.StatusBadRequest, "InvalidInput", err.Error())
+		storageError(w, r, http.StatusBadRequest, "InvalidInput", err.Error())
 		return
 	}
-	ct := r.Header.Get("Content-Type")
+	ct := strings.TrimSpace(r.Header.Get("x-ms-blob-content-type"))
+	if ct == "" {
+		ct = r.Header.Get("Content-Type")
+	}
 	if err := h.Store.PutBlob(account, container, blob, body, ct); err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
+	w.Header().Set("ETag", storageETagFor(body))
+	w.Header().Set("Last-Modified", storageTimeNow())
 	w.Header().Set("x-ms-request-server-encrypted", "false")
+	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -242,18 +287,57 @@ func (h *Handler) getBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	content, ct, ok, err := h.Store.GetBlob(account, container, blob)
 	if err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
 	if !ok {
-		azerrors.StorageError(w, http.StatusNotFound, "BlobNotFound", "The specified blob does not exist.")
+		if exists, cerr := h.Store.ContainerExists(account, container); cerr == nil && !exists {
+			storageError(w, r, http.StatusNotFound, "ContainerNotFound", "The specified container does not exist.")
+			return
+		}
+		storageError(w, r, http.StatusNotFound, "BlobNotFound", "The specified blob does not exist.")
 		return
 	}
-	if ct != "" {
-		w.Header().Set("Content-Type", ct)
+	if ct == "" {
+		ct = "application/octet-stream"
 	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(content)
+	etag := storageETagFor(content)
+	lastModified := storageTimeNow()
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Last-Modified", lastModified)
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("x-ms-blob-type", "BlockBlob")
+	w.Header().Set("x-ms-server-encrypted", "false")
+	w.Header().Set("x-ms-lease-status", "unlocked")
+	w.Header().Set("x-ms-lease-state", "available")
+	w.Header().Set("Accept-Ranges", "bytes")
+
+	total := int64(len(content))
+	rangeHeader := strings.TrimSpace(r.Header.Get("x-ms-range"))
+	if rangeHeader == "" {
+		rangeHeader = strings.TrimSpace(r.Header.Get("Range"))
+	}
+	status := http.StatusOK
+	payload := content
+	if rangeHeader != "" {
+		start, end, ranged, invalid := parseByteRange(rangeHeader, total)
+		if invalid {
+			w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(total, 10))
+			storageError(w, r, http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "The range specified is invalid for the current size of the resource.")
+			return
+		}
+		if ranged {
+			status = http.StatusPartialContent
+			payload = content[start : end+1]
+			w.Header().Set("Content-Range", "bytes "+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10)+"/"+strconv.FormatInt(total, 10))
+		}
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(payload)
 }
 
 func (h *Handler) deleteBlob(w http.ResponseWriter, r *http.Request) {
@@ -265,14 +349,33 @@ func (h *Handler) deleteBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	ok, err := h.Store.DeleteBlob(account, container, blob)
 	if err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
 	if !ok {
-		azerrors.StorageError(w, http.StatusNotFound, "BlobNotFound", "The specified blob does not exist.")
+		storageError(w, r, http.StatusNotFound, "BlobNotFound", "The specified blob does not exist.")
 		return
 	}
+	w.Header().Set("x-ms-delete-type-permanent", "true")
+	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusAccepted)
+}
+
+func (h *Handler) listQueues(w http.ResponseWriter, r *http.Request) {
+	account := r.PathValue("account")
+	if !h.authorizeDataPlane(w, r, account) {
+		return
+	}
+	names, err := h.Store.ListQueues(account)
+	if err != nil {
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	if wantsAzureListXML(r) || standardStorageClient(r) {
+		writeQueueEnumerationXML(w, serviceEndpoint(r), r.URL.Query().Get("prefix"), names)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"queues": names})
 }
 
 func (h *Handler) putQueue(w http.ResponseWriter, r *http.Request) {
@@ -282,10 +385,26 @@ func (h *Handler) putQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.Store.CreateQueue(account, queue); err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
+	w.Header().Set("ETag", storageETagForString(account, "queue", queue))
+	w.Header().Set("Last-Modified", storageTimeNow())
+	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusCreated)
+}
+
+func (h *Handler) deleteQueue(w http.ResponseWriter, r *http.Request) {
+	account := r.PathValue("account")
+	queue := r.PathValue("queue")
+	if !h.authorizeDataPlane(w, r, account) {
+		return
+	}
+	if _, err := h.Store.DeleteQueue(account, queue); err != nil {
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) postQueueMessage(w http.ResponseWriter, r *http.Request) {
@@ -294,23 +413,29 @@ func (h *Handler) postQueueMessage(w http.ResponseWriter, r *http.Request) {
 	if !h.authorizeDataPlane(w, r, account) {
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	body, err := readBoundedBody(r, 1<<20)
 	if err != nil {
-		azerrors.StorageError(w, http.StatusBadRequest, "InvalidInput", err.Error())
+		storageError(w, r, http.StatusBadRequest, "InvalidInput", err.Error())
 		return
 	}
-	msg := strings.TrimSpace(string(body))
-	var envelope struct {
-		MessageText string `json:"MessageText"`
-	}
-	if json.Unmarshal(body, &envelope) == nil && envelope.MessageText != "" {
-		msg = envelope.MessageText
-	}
-	if err := h.Store.Enqueue(account, queue, msg); err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+	msgText, err := enqueueMessageText(r, body)
+	if err != nil {
+		storageError(w, r, http.StatusBadRequest, "InvalidXml", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]string{"messageId": "1"})
+	msg, err := h.Store.EnqueueMessage(account, queue, msgText)
+	if err != nil {
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	standard := standardStorageClient(r) ||
+		strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "xml") ||
+		strings.HasSuffix(strings.TrimSuffix(r.URL.Path, "/"), "/messages")
+	if standard {
+		writeQueuePutXML(w, msg)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"messageId": strconv.FormatInt(msg.ID, 10)})
 }
 
 func (h *Handler) getQueueMessage(w http.ResponseWriter, r *http.Request) {
@@ -321,14 +446,23 @@ func (h *Handler) getQueueMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	comp := strings.ToLower(strings.TrimSpace(q.Get("comp")))
-	if comp == "metadata" {
+	restype := strings.ToLower(strings.TrimSpace(q.Get("restype")))
+	standard := standardStorageClient(r) || strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/messages")
+	if comp == "metadata" || (restype == "queue" && !strings.EqualFold(strings.TrimSpace(q.Get("peekonly")), "true")) {
 		count, err := h.Store.CountVisibleQueueMessages(account, queue)
 		if err != nil {
-			azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+			storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 			return
 		}
 		w.Header().Set("x-ms-approximate-messages-count", strconv.Itoa(count))
 		w.Header().Set("x-ms-queue-name", queue)
+		w.Header().Set("ETag", storageETagForString(account, "queue", queue))
+		w.Header().Set("Last-Modified", storageTimeNow())
+		if standard {
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"approximateMessagesCount": count,
 			"queue":                    queue,
@@ -339,52 +473,73 @@ func (h *Handler) getQueueMessage(w http.ResponseWriter, r *http.Request) {
 	if peek {
 		limit, ok := parseNumOfMessages(q.Get("numofmessages"))
 		if !ok {
-			azerrors.StorageError(w, http.StatusBadRequest, "InvalidInput", "invalid numofmessages")
+			storageError(w, r, http.StatusBadRequest, "InvalidInput", "invalid numofmessages")
 			return
 		}
-		msgs, err := h.Store.PeekN(account, queue, limit)
+		msgs, err := h.Store.PeekMessages(account, queue, limit)
 		if err != nil {
-			azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+			storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+			return
+		}
+		if standard {
+			writeQueueMessagesXML(w, http.StatusOK, msgs, false)
 			return
 		}
 		if len(msgs) == 0 {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		writeQueueMessages(w, http.StatusOK, msgs)
+		writeQueueMessagesJSON(w, http.StatusOK, msgs)
 		return
 	}
 	limit, ok := parseNumOfMessages(q.Get("numofmessages"))
 	if !ok {
-		azerrors.StorageError(w, http.StatusBadRequest, "InvalidInput", "invalid numofmessages")
+		storageError(w, r, http.StatusBadRequest, "InvalidInput", "invalid numofmessages")
 		return
 	}
 	vis := 0
 	if v := q.Get("visibilitytimeout"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 {
-			azerrors.StorageError(w, http.StatusBadRequest, "InvalidInput", "invalid visibilitytimeout")
+			storageError(w, r, http.StatusBadRequest, "InvalidInput", "invalid visibilitytimeout")
 			return
 		}
 		vis = n
 	}
-	msgs := make([]string, 0, limit)
-	for len(msgs) < limit {
-		body, ok, err := h.Store.Dequeue(account, queue, vis)
-		if err != nil {
-			azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
-			return
-		}
-		if !ok {
-			break
-		}
-		msgs = append(msgs, body)
+	msgs, err := h.Store.DequeueMessages(account, queue, limit, vis)
+	if err != nil {
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	if standard {
+		writeQueueMessagesXML(w, http.StatusOK, msgs, true)
+		return
 	}
 	if len(msgs) == 0 {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	writeQueueMessages(w, http.StatusOK, msgs)
+	writeQueueMessagesJSON(w, http.StatusOK, msgs)
+}
+
+func writeQueueMessagesJSON(w http.ResponseWriter, code int, msgs []store.QueueMessage) {
+	type message struct {
+		MessageText string `json:"MessageText"`
+	}
+	items := make([]message, 0, len(msgs))
+	texts := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		items = append(items, message{MessageText: m.Body})
+		texts = append(texts, m.Body)
+	}
+	first := ""
+	if len(texts) > 0 {
+		first = texts[0]
+	}
+	writeJSON(w, code, map[string]any{
+		"MessageText": first,
+		"Messages":    items,
+	})
 }
 
 // parseNumOfMessages parses the queue numofmessages query: default 1, clamp 32,
@@ -404,47 +559,43 @@ func parseNumOfMessages(raw string) (int, bool) {
 	return n, true
 }
 
-func writeQueueMessages(w http.ResponseWriter, code int, msgs []string) {
-	type message struct {
-		MessageText string `json:"MessageText"`
-	}
-	items := make([]message, 0, len(msgs))
-	for _, m := range msgs {
-		items = append(items, message{MessageText: m})
-	}
-	writeJSON(w, code, map[string]any{
-		"MessageText": msgs[0],
-		"Messages":    items,
-	})
-}
-
 func (h *Handler) authorizeDataPlane(w http.ResponseWriter, r *http.Request, account string) bool {
 	if authn.HasSAS(r) {
 		return h.authorizeSAS(w, r, account)
 	}
 	if acct, sig, ok := authn.ParseSharedKeyAuthorization(r.Header.Get("Authorization")); ok {
-		if acct != account {
-			azerrors.StorageError(w, http.StatusForbidden, "AuthenticationFailed", "account name mismatch")
-			return false
-		}
 		key, found, err := h.Store.GetStorageAccountKey(account)
 		if err != nil {
-			azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+			storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 			return false
 		}
 		if !found {
-			azerrors.StorageError(w, http.StatusNotFound, "AccountNotFound", "storage account not found")
+			storageError(w, r, http.StatusNotFound, "AccountNotFound", "storage account not found")
 			return false
 		}
-		if !authn.VerifyStorageSharedKey(key, authn.StorageStringToSign(r), sig) {
-			azerrors.StorageError(w, http.StatusForbidden, "AuthenticationFailed", "SharedKey signature invalid")
-			return false
+		if acct == account {
+			if !authn.VerifyStorageSharedKey(key, authn.StorageStringToSign(r), sig) {
+				storageError(w, r, http.StatusForbidden, "AuthenticationFailed", "SharedKey signature invalid")
+				return false
+			}
+			return true
 		}
-		return true
+		// Some path-style SDK clients derive the signed account from the
+		// endpoint path ("service/account"). Keep the route account binding.
+		service := ""
+		if parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/"); len(parts) >= 2 {
+			service = parts[0]
+		}
+		if service != "" && acct == service+"/"+account &&
+			authn.VerifyStorageSharedKey(key, authn.StorageStringToSignWithAccount(r, acct), sig) {
+			return true
+		}
+		storageError(w, r, http.StatusForbidden, "AuthenticationFailed", "account name mismatch")
+		return false
 	}
 	sub, rg, _, exists, err := h.Store.GetStorageAccountByName(account)
 	if err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return false
 	}
 	if !exists {
@@ -475,7 +626,7 @@ func (h *Handler) rejectUnresolvedStorageAccount(w http.ResponseWriter, r *http.
 		azerrors.InvalidAuthenticationTokenAudience(w, "")
 		return
 	}
-	azerrors.StorageError(w, http.StatusNotFound, "AccountNotFound", "storage account not found")
+	storageError(w, r, http.StatusNotFound, "AccountNotFound", "storage account not found")
 }
 
 func storageAccountScope(sub, rg, name string) string {
@@ -561,16 +712,16 @@ func storageDataAction(r *http.Request) string {
 
 func (h *Handler) authorizeSAS(w http.ResponseWriter, r *http.Request, account string) bool {
 	if account == "" {
-		azerrors.StorageError(w, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
+		storageError(w, r, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
 		return false
 	}
 	key, found, err := h.Store.GetStorageAccountKey(account)
 	if err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return false
 	}
 	if !found {
-		azerrors.StorageError(w, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
+		storageError(w, r, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
 		return false
 	}
 	now := time.Now().UTC()
@@ -578,7 +729,7 @@ func (h *Handler) authorizeSAS(w http.ResponseWriter, r *http.Request, account s
 		now = h.Auth.Now()
 	}
 	if !authn.VerifyStorageSAS(key, r, now) {
-		azerrors.StorageError(w, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
+		storageError(w, r, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
 		return false
 	}
 	return true

@@ -334,6 +334,40 @@ func (s *Service) queryResourceGraph(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func parseEqualityFilter(filter, field string) string {
+	if strings.TrimSpace(filter) == "" {
+		return ""
+	}
+	// Handles the OData forms sent by az resource list, e.g.
+	// "resourceGroup eq 'rg-name'" or "resourceType eq 'Microsoft.X/y'".
+	parts := strings.Split(filter, " and ")
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		lower := strings.ToLower(part)
+		needle := strings.ToLower(field) + " eq "
+		if !strings.HasPrefix(lower, needle) {
+			continue
+		}
+		value := strings.TrimSpace(part[len(needle):])
+		value = strings.Trim(value, "'\"")
+		return value
+	}
+	return ""
+}
+
+func resourceGroupFromID(id string) string {
+	const marker = "/resourceGroups/"
+	i := strings.Index(id, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := id[i+len(marker):]
+	if j := strings.IndexByte(rest, '/'); j >= 0 {
+		return rest[:j]
+	}
+	return rest
+}
+
 func uniqueNonEmpty(in []string) []string {
 	seen := map[string]struct{}{}
 	var out []string

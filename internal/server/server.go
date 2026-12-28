@@ -188,14 +188,28 @@ func (s *Server) handleMetadataEndpoints(w http.ResponseWriter, r *http.Request)
 	}
 	login := base + "/"
 	writeJSONMeta(w, http.StatusOK, map[string]any{
+		"name":            "AzureCloud",
+		"resourceManager": rm,
+		"gallery":         rm + "/gallery",
+		"graph":           base,
+		"portal":          base,
+		"graphAudience":   "https://graph.microsoft.com/",
 		"galleryEndpoint": rm + "/gallery",
 		"graphEndpoint":   base,
 		"portalEndpoint":  base,
 		"authentication": map[string]any{
 			"loginEndpoint":    login,
-			"audiences":        []string{rm, "https://management.core.windows.net/", "https://management.azure.com/"},
+			"audiences":        []string{"https://management.azure.com/", "https://management.core.windows.net/", rm},
 			"tenant":           "common",
 			"identityProvider": "AAD",
+		},
+		"suffixes": map[string]any{
+			"acrLoginServer":                      ".azurecr.io",
+			"azureDataLakeAnalyticsCatalogAndJob": "azuredatalakeanalytics.net",
+			"azureDataLakeStoreFileSystem":        "azuredatalakestore.net",
+			"keyVaultDns":                         ".vault.azure.net",
+			"sqlServerHostname":                   ".database.windows.net",
+			"storage":                             "core.windows.net",
 		},
 	})
 }
@@ -224,9 +238,30 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), ctxRequestID, reqID)
 		r = r.WithContext(ctx)
 		hostroute.Apply(r)
+		// Azure PowerShell clients built from a ResourceManagerUrl without a
+		// trailing slash issue //subscriptions/... requests. Go's ServeMux
+		// answers those with a 307 redirect, which drops the Authorization
+		// header. Normalize leading duplicate slashes before routing.
+		if strings.HasPrefix(r.URL.Path, "//") {
+			u := *r.URL
+			u.Path = "/" + strings.TrimLeft(r.URL.Path, "/")
+			u.RawPath = ""
+			r = r.Clone(ctx)
+			r.URL = &u
+		}
 		if p := canonicalizeARMPath(r.URL.Path); p != r.URL.Path {
 			u := *r.URL
 			u.Path = p
+			u.RawPath = ""
+			r = r.Clone(ctx)
+			r.URL = &u
+		}
+		if keyVaultDataPlanePath(r.URL.Path) && len(r.URL.Path) > 1 && strings.HasSuffix(r.URL.Path, "/") {
+			u := *r.URL
+			u.Path = strings.TrimRight(r.URL.Path, "/")
+			if u.Path == "" {
+				u.Path = "/"
+			}
 			u.RawPath = ""
 			r = r.Clone(ctx)
 			r.URL = &u
@@ -243,6 +278,13 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		}
 
 		path := r.URL.Path
+		// Key Vault data plane issues its own Key Vault-shaped 401 challenge
+		// (WWW-Authenticate with vault resource) so official SDK challenge-auth
+		// clients can obtain a vault-audience token.
+		if keyVaultDataPlanePath(path) {
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
 		if strings.HasPrefix(path, "/blob/") || strings.HasPrefix(path, "/queue/") || strings.HasPrefix(path, "/table/") {
 			authzHeader := r.Header.Get("Authorization")
 			if strings.HasPrefix(authzHeader, "SharedKey") || authn.HasSAS(r) {
@@ -250,8 +292,10 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 				return
 			}
 		}
-		// Cosmos lab account-key header is verified in the handler (not Bearer).
-		if strings.HasPrefix(path, "/cosmos/") && strings.TrimSpace(r.Header.Get("x-ms-cosmos-account-key")) != "" {
+		// Cosmos master-key HMAC and the legacy lab account-key header are verified in the handler.
+		if strings.HasPrefix(path, "/cosmos/") &&
+			(strings.TrimSpace(r.Header.Get("x-ms-cosmos-account-key")) != "" ||
+				authn.LooksLikeCosmosDataPlaneAuthorization(r.Header.Get("Authorization"))) {
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
@@ -270,13 +314,56 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// StartAMQP starts the AMQP 1.0 lite listener in the background.
+func keyVaultDataPlanePath(path string) bool {
+	if path == "/secrets" || strings.HasPrefix(path, "/secrets/") ||
+		path == "/keys" || strings.HasPrefix(path, "/keys/") ||
+		path == "/certificates" || strings.HasPrefix(path, "/certificates/") ||
+		path == "/deletedsecrets" || strings.HasPrefix(path, "/deletedsecrets/") {
+		return true
+	}
+	return path == "/keyvault" || strings.HasPrefix(path, "/keyvault/")
+}
+
+// StartAMQP starts the plaintext AMQP 1.0 listener and the TLS AMQPS listener
+// (standard Service Bus port 5671) in the background.
 func (s *Server) StartAMQP(ctx context.Context) error {
-	addr := s.cfg.AMQPListenAddr
-	go func() {
-		_ = amqp.Start(ctx, addr, s.store)
-	}()
+	sbBackend := amqp.NewServiceBusBackend(s.store)
+	ehBackend := amqp.NewEventHubsBackend(s.store, s.authn, s.authz)
+	backend := amqp.NewMultiplexBackend(sbBackend, ehBackend)
+	core := amqp.NewServer(amqp.Config{Backend: backend})
+	if addr := strings.TrimSpace(s.cfg.AMQPListenAddr); addr != "" && !s.cfgDisabledAMQP(addr) {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("amqp listen %s: %w", addr, err)
+		}
+		go func() { _ = core.Serve(ctx, ln) }()
+	}
+	if addr := strings.TrimSpace(s.cfg.AMQPSListenAddr); addr != "" && !s.cfgDisabledAMQP(addr) {
+		extra := append(tlsutil.HostnamesFromPublicURL(s.cfg.PublicURL), "*.servicebus.windows.net")
+		paths, err := tlsutil.EnsureListenCert(s.secretsDir(), time.Time{}, extra...)
+		if err != nil {
+			return fmt.Errorf("amqps cert: %w", err)
+		}
+		tlsCfg, err := tlsutil.LoadTLSConfig(paths)
+		if err != nil {
+			return fmt.Errorf("amqps tls: %w", err)
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("amqps listen %s: %w", addr, err)
+		}
+		go func() { _ = core.Serve(ctx, tls.NewListener(ln, tlsCfg)) }()
+	}
 	return nil
+}
+
+func (s *Server) cfgDisabledAMQP(addr string) bool {
+	switch strings.ToLower(strings.TrimSpace(addr)) {
+	case "off", "disabled", "none", "-":
+		return true
+	default:
+		return false
+	}
 }
 
 // ListenAndServeContext serves until ctx is cancelled, then drains with a timeout.

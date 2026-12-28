@@ -129,13 +129,14 @@ func TestListSubscriptionResourcesPopulatedAndReaderAllowed(t *testing.T) {
 			t.Fatalf("resource %s = %#v", id, item)
 		}
 	}
-	rgID := "/subscriptions/" + sub + "/resourceGroups/rg-a"
-	if rgItem, ok := byID[rgID]; !ok || rgItem["type"] != "Microsoft.Resources/resourceGroups" {
-		t.Fatalf("resource group item missing: %#v", rootBody)
-	}
 	for id := range byID {
 		if strings.Contains(id, otherSub) || strings.Contains(id, "kv-other") || strings.Contains(id, "rg-other") {
 			t.Fatalf("cross-subscription resource leaked: %s", id)
+		}
+	}
+	for id := range byID {
+		if strings.Contains(id, "/resourceGroups/rg-a") && !strings.Contains(id, "/providers/") {
+			t.Fatalf("resources list must not return resource group items: %s", id)
 		}
 	}
 

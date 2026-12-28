@@ -396,9 +396,21 @@ func (s *Service) handleListFIC(w http.ResponseWriter, r *http.Request) {
 	if !s.requireGraph(w, r) {
 		return
 	}
-	obj, _, _, ok, _ := s.Store.ResolveEntraApp(s.appTenant(), r.PathValue("appId"))
+	p, ok := authn.PrincipalFromContext(r.Context())
 	if !ok {
+		azerrors.WriteGraph(w, http.StatusUnauthorized, "InvalidAuthenticationToken", "Access token is empty or invalid.")
+		return
+	}
+	obj, appID, _, found, _ := s.Store.ResolveEntraApp(s.appTenant(), r.PathValue("appId"))
+	if !found {
+		if !s.graphPrincipalHasApplicationReadRole(p) && !s.graphPrincipalOwnsResource(p.ID, r.PathValue("appId")) {
+			azerrors.WriteGraph(w, http.StatusForbidden, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.")
+			return
+		}
 		azerrors.WriteGraph(w, http.StatusNotFound, "Request_ResourceNotFound", "application not found")
+		return
+	}
+	if !s.requireGraphApplicationItemRead(w, r, obj, appID) {
 		return
 	}
 	list, err := s.Store.ListFICs(obj)

@@ -39,7 +39,7 @@ func TestEventGridSubscriptionValidationRequired(t *testing.T) {
 		t.Fatal(err)
 	}
 	res.Body.Close()
-	if res.StatusCode != http.StatusOK {
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated {
 		t.Fatalf("put topic %d", res.StatusCode)
 	}
 
@@ -79,7 +79,7 @@ func TestEventGridSubscriptionValidationRequired(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sres.Body.Close()
-	if sres.StatusCode != http.StatusOK {
+	if sres.StatusCode != http.StatusOK && sres.StatusCode != http.StatusCreated {
 		b, _ := io.ReadAll(sres.Body)
 		t.Fatalf("expected validation success %d %s", sres.StatusCode, b)
 	}

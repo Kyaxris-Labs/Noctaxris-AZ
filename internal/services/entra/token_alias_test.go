@@ -128,7 +128,7 @@ func TestTokenAliasesDeviceRefreshAndWIF(t *testing.T) {
 		t.Fatalf("bad password status=%d body=%s", badPW.Code, badPW.Body.String())
 	}
 	pw := tokenPOST(t, mux, "/"+config.DefaultTenantID+"/oauth2/v2.0/token",
-		"grant_type=password&username=lab-admin@lab.local&password="+url.QueryEscape(store.SeededLabAdminPassword))
+		"grant_type=password&username=lab-admin@lab.local&password="+url.QueryEscape(store.SeededLabAdminPassword)+"&client_id=lab-public-cli")
 	if pw.Code != http.StatusOK {
 		t.Fatalf("password status=%d body=%s", pw.Code, pw.Body.String())
 	}
@@ -138,7 +138,8 @@ func TestTokenAliasesDeviceRefreshAndWIF(t *testing.T) {
 	if rt == "" {
 		t.Fatal("refresh_token missing")
 	}
-	rf := tokenPOST(t, mux, "/common/oauth2/v2.0/token", "grant_type=refresh_token&refresh_token="+url.QueryEscape(rt))
+	rf := tokenPOST(t, mux, "/common/oauth2/v2.0/token",
+		"grant_type=refresh_token&refresh_token="+url.QueryEscape(rt)+"&client_id=lab-public-cli")
 	if rf.Code != http.StatusOK {
 		t.Fatalf("refresh status=%d body=%s", rf.Code, rf.Body.String())
 	}

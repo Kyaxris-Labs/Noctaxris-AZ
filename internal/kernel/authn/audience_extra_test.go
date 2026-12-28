@@ -8,10 +8,10 @@ import (
 
 func TestAudienceKindsPositiveNegativeBoundary(t *testing.T) {
 	cases := []struct {
-		name string
-		aud  string
+		name  string
+		aud   string
 		check func(authn.Principal) bool
-		want bool
+		want  bool
 	}{
 		{"arm", authn.AudienceARM, authn.Principal.AllowsARM, true},
 		{"arm-legacy", authn.AudienceARMLegacy, authn.Principal.AllowsARM, true},
@@ -24,7 +24,11 @@ func TestAudienceKindsPositiveNegativeBoundary(t *testing.T) {
 		}, false},
 		{"servicebus", authn.AudienceServiceBus, authn.Principal.AllowsServiceBus, true},
 		{"eventhubs", authn.AudienceEventHubs, authn.Principal.AllowsEventHubs, true},
-		{"eventhubs-opaque", "", authn.Principal.AllowsEventHubs, true},
+		{"eventhubs-slash", authn.AudienceEventHubs + "/", authn.Principal.AllowsEventHubs, true},
+		{"eventhubs-opaque", "", authn.Principal.AllowsEventHubs, false},
+		{"eventhubs-arm", authn.AudienceARM, authn.Principal.AllowsEventHubs, false},
+		{"eventhubs-graph", authn.AudienceGraph, authn.Principal.AllowsEventHubs, false},
+		{"eventhubs-mixed", authn.AudienceEventHubs + " " + authn.AudienceARM, authn.Principal.AllowsEventHubs, false},
 		{"eventgrid", authn.AudienceEventGrid, authn.Principal.AllowsEventGrid, true},
 		{"appconfig", authn.AudienceAppConfig, authn.Principal.AllowsAppConfig, true},
 		{"cognitive", authn.AudienceCognitive, authn.Principal.AllowsCognitive, true},
@@ -52,6 +56,31 @@ func TestAudienceKindsPositiveNegativeBoundary(t *testing.T) {
 	}
 	if authn.NormalizeAudience("  https://vault.azure.net/  ") != "https://vault.azure.net" {
 		t.Fatal("normalize should trim space and slash")
+	}
+
+	labGraph := authn.Principal{
+		ID:        "sp",
+		Audiences: []string{"https://127.0.0.1:4599"},
+		Issuer:    "https://127.0.0.1:4599/00000000-0000-0000-0000-000000000001/v2.0",
+	}
+	if !labGraph.AllowsGraph() || labGraph.AllowsARM() {
+		t.Fatalf("lab graph alias should allow Graph only: %+v", labGraph)
+	}
+	otherOrigin := authn.Principal{
+		ID:        "sp",
+		Audiences: []string{"https://evil.example"},
+		Issuer:    "https://127.0.0.1:4599/00000000-0000-0000-0000-000000000001/v2.0",
+	}
+	if otherOrigin.AllowsGraph() {
+		t.Fatal("foreign origin must not be a graph alias")
+	}
+	issuerAsAud := authn.Principal{
+		ID:        "sp",
+		Audiences: []string{"https://127.0.0.1:4599/00000000-0000-0000-0000-000000000001/v2.0"},
+		Issuer:    "https://127.0.0.1:4599/00000000-0000-0000-0000-000000000001/v2.0",
+	}
+	if issuerAsAud.AllowsGraph() {
+		t.Fatal("issuer-shaped audience must stay rejected")
 	}
 }
 

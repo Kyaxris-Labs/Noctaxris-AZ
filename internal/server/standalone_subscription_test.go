@@ -175,9 +175,17 @@ func TestStandaloneSubscriptionSeedRootIsolationAndIdempotent(t *testing.T) {
 		t.Fatal("refresh token missing")
 	}
 
+	missingClient := tokenForm(t, h, cfg.TenantID, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {seeded.RefreshToken},
+	})
+	if missingClient.Code == http.StatusOK || strings.Contains(missingClient.Body.String(), "access_token") {
+		t.Fatalf("refresh without client_id minted: status=%d body=%s", missingClient.Code, missingClient.Body.String())
+	}
 	refresh := tokenForm(t, h, cfg.TenantID, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {seeded.RefreshToken},
+		"client_id":     {seeded.UserID},
 	})
 	if refresh.Code != http.StatusOK {
 		t.Fatalf("refresh status=%d body=%s", refresh.Code, refresh.Body.String())
@@ -198,6 +206,7 @@ func TestStandaloneSubscriptionSeedRootIsolationAndIdempotent(t *testing.T) {
 	switched := tokenForm(t, h, cfg.TenantID, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {seeded.RefreshToken},
+		"client_id":     {seeded.UserID},
 		"resource":      {authn.AudienceVault},
 	})
 	if switched.Code == http.StatusOK || !strings.Contains(switched.Body.String(), "invalid_grant") {

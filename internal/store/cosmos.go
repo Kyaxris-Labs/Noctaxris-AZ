@@ -82,6 +82,42 @@ SELECT subscription_id, resource_group, location, key_sealed FROM cosmos_account
 	return sub, rg, location, string(raw), true, nil
 }
 
+// CosmosAccountRecord is a Cosmos DB ARM account row without key material.
+type CosmosAccountRecord struct {
+	SubscriptionID string
+	ResourceGroup  string
+	Name           string
+	Location       string
+}
+
+// ListCosmosAccounts lists Cosmos accounts in a subscription and optional resource group.
+func (s *Store) ListCosmosAccounts(subscriptionID, resourceGroup string) ([]CosmosAccountRecord, error) {
+	q := `SELECT subscription_id, resource_group, name, location FROM cosmos_accounts`
+	args := []any{}
+	if strings.TrimSpace(resourceGroup) != "" {
+		q += ` WHERE subscription_id = ? AND resource_group = ?`
+		args = append(args, subscriptionID, resourceGroup)
+	} else if strings.TrimSpace(subscriptionID) != "" {
+		q += ` WHERE subscription_id = ?`
+		args = append(args, subscriptionID)
+	}
+	q += ` ORDER BY name`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CosmosAccountRecord
+	for rows.Next() {
+		var rec CosmosAccountRecord
+		if err := rows.Scan(&rec.SubscriptionID, &rec.ResourceGroup, &rec.Name, &rec.Location); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
 // CreateCosmosDatabase creates a database.
 func (s *Store) CreateCosmosDatabase(account, name string) error {
 	_, err := s.db.Exec(`INSERT OR IGNORE INTO cosmos_databases (account, name) VALUES (?, ?)`, account, name)

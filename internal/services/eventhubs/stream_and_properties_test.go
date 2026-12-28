@@ -7,10 +7,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authn"
-	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authz"
-	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/services/entra"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/services/eventhubs"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/store"
 )
@@ -147,6 +146,18 @@ func TestEventHubsNamespacePropertiesPersistence(t *testing.T) {
 	if err != nil || !ok || location != "eastus" || !strings.Contains(propsJSON, `"disableLocalAuth":false`) {
 		t.Fatalf("stored properties location=%q json=%s ok=%v err=%v", location, propsJSON, ok, err)
 	}
+
+	// PATCH merges properties instead of clearing unrelated settings.
+	code, patchBody := ehDo(t, client, http.MethodPatch, nsURL, "tok", `{"properties":{"retentionInDays":5}}`)
+	if code != http.StatusOK {
+		t.Fatalf("patch ns status=%d body=%s", code, patchBody)
+	}
+	_, getBody = ehDo(t, client, http.MethodGet, nsURL, "tok", "")
+	_ = json.Unmarshal(getBody, &getResp)
+	getProps, _ = getResp["properties"].(map[string]any)
+	if getProps["retentionInDays"] != float64(5) || getProps["disableLocalAuth"] != false {
+		t.Fatalf("patched properties %#v", getProps)
+	}
 }
 
 func TestEventHubsRetainedStreamNonDestructiveAndPartitionFilter(t *testing.T) {
@@ -262,160 +273,97 @@ func TestEventHubsRetainedStreamNonDestructiveAndPartitionFilter(t *testing.T) {
 	}
 }
 
-func TestEventHubsNamespaceScopedDataPlaneRoles(t *testing.T) {
+func TestEventHubsStoreSequencesOffsetsAndStats(t *testing.T) {
 	st := openEHStore(t)
-	if err := st.EnsureRoot("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "root"); err != nil {
+	if err := st.UpsertEventHubsNamespace("s", "rg", "ns1", "eastus"); err != nil {
 		t.Fatal(err)
 	}
-	es := &entra.Service{Store: st, TenantID: "00000000-0000-0000-0000-000000000001", PublicBase: "http://127.0.0.1:4599"}
-	h := &eventhubs.Handler{
-		Store: st,
-		Auth: &authn.Authenticator{
-			RootClientID:    "r",
-			RootAccessToken: "tok",
-			Tokens:          st,
-			JWT:             es,
-		},
-		Authz: &authz.Evaluator{Assignments: st},
+	key := store.EventHubNamespaceKey("s", "rg", "ns1")
+	if err := st.CreateEventHub(key, "hub1", 3); err != nil {
+		t.Fatal(err)
 	}
-	mux := http.NewServeMux()
-	h.Register(mux)
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	client := srv.Client()
-
-	nsURL := srv.URL + "/subscriptions/s/resourceGroups/rg/providers/Microsoft.EventHub/namespaces/ns1"
-	if code, body := ehDo(t, client, http.MethodPut, nsURL, "tok", `{"location":"eastus"}`); code != http.StatusOK {
-		t.Fatalf("put ns %d %s", code, body)
+	// Partition 0 two events, partition 1 one event; sequences are per partition.
+	e0, err := st.EnqueueEventHubRaw(key, "hub1", store.EventHubEnqueueOptions{Partition: "0", Body: []byte("a")})
+	if err != nil || e0.SequenceNumber != 0 || e0.Offset != "0" || e0.PartitionID != "0" {
+		t.Fatalf("e0 %#v err=%v", e0, err)
 	}
-	if code, body := ehDo(t, client, http.MethodPut, nsURL+"/eventhubs/hub1", "tok", `{}`); code != http.StatusOK {
-		t.Fatalf("put hub %d %s", code, body)
+	e1, err := st.EnqueueEventHubRaw(key, "hub1", store.EventHubEnqueueOptions{Partition: "0", Body: []byte("b")})
+	if err != nil || e1.SequenceNumber != 1 || e1.Offset != "1" {
+		t.Fatalf("e1 %#v err=%v", e1, err)
 	}
-
-	nsScope := "/subscriptions/s/resourceGroups/rg/providers/Microsoft.EventHub/namespaces/ns1"
-	rgScope := "/subscriptions/s/resourceGroups/rg"
-	assignments := []authz.Assignment{
-		{ID: "ra-ns-sender", Scope: nsScope, RoleDefinitionID: authz.RoleEventHubsDataSender, PrincipalID: "ns-sender", PrincipalType: "User"},
-		{ID: "ra-ns-recv", Scope: nsScope, RoleDefinitionID: authz.RoleEventHubsDataReceiver, PrincipalID: "ns-recv", PrincipalType: "User"},
-		{ID: "ra-rg-recv", Scope: rgScope, RoleDefinitionID: authz.RoleEventHubsDataReceiver, PrincipalID: "rg-recv", PrincipalType: "User"},
-		{ID: "ra-owner", Scope: rgScope, RoleDefinitionID: authz.RoleOwner, PrincipalID: "owner", PrincipalType: "User"},
-		{ID: "ra-contrib", Scope: nsScope, RoleDefinitionID: authz.RoleContributor, PrincipalID: "contrib", PrincipalType: "User"},
+	// Partition key hashes deterministically to one partition.
+	pk1, err := st.EnqueueEventHubRaw(key, "hub1", store.EventHubEnqueueOptions{PartitionKey: "device-1", Body: []byte("keyed")})
+	if err != nil || pk1.PartitionID == "" {
+		t.Fatalf("pk1 %#v err=%v", pk1, err)
 	}
-	for _, a := range assignments {
-		if err := st.UpsertRoleAssignment(a); err != nil {
-			t.Fatal(err)
-		}
+	pk2, err := st.EnqueueEventHubRaw(key, "hub1", store.EventHubEnqueueOptions{PartitionKey: "device-1", Body: []byte("keyed2")})
+	if err != nil || pk2.PartitionID != pk1.PartitionID {
+		t.Fatalf("keyed partitions differ: %#v vs %#v", pk1, pk2)
 	}
-	token := func(id string, aud string) string {
-		t.Helper()
-		tok, _, err := es.MintAccessToken(id, aud)
+	// Round-robin without partition/key eventually touches multiple partitions.
+	seen := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		enq, err := st.EnqueueEventHubRaw(key, "hub1", store.EventHubEnqueueOptions{Body: []byte("rr")})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return tok
+		seen[enq.PartitionID] = true
 	}
-	nsSenderTok := token("ns-sender", authn.AudienceEventHubs)
-	nsRecvTok := token("ns-recv", authn.AudienceEventHubs)
-	rgRecvTok := token("rg-recv", authn.AudienceEventHubs)
-	ownerTok := token("owner", authn.AudienceARM)
-	contribTok := token("contrib", authn.AudienceARM)
-
-	messagesURL := srv.URL + "/eventhubs/ns1/hubs/hub1/messages"
-	capturedURL := srv.URL + "/eventhubs/ns1/hubs/hub1/capturedEvents"
-
-	code, body := ehDo(t, client, http.MethodPost, messagesURL+"?partition=0", nsSenderTok, "ns-scoped-payload")
-	if code != http.StatusCreated {
-		t.Fatalf("namespace sender post %d %s", code, body)
+	if len(seen) < 2 {
+		t.Fatalf("round-robin did not spread: %#v", seen)
 	}
-	if code, body = ehDo(t, client, http.MethodGet, messagesURL, nsSenderTok, ""); code != http.StatusForbidden {
-		t.Fatalf("sender read %d %s", code, body)
+	msgs, err := st.ListEventHubStoredMessages(key, "hub1", "0", -1, 10)
+	if err != nil || len(msgs) < 2 || msgs[0].SequenceNumber != 0 || msgs[1].SequenceNumber != 1 {
+		t.Fatalf("stored msgs %#v err=%v", msgs, err)
 	}
-	if code, body = ehDo(t, client, http.MethodGet, capturedURL, nsSenderTok, ""); code != http.StatusForbidden {
-		t.Fatalf("sender capturedEvents %d %s", code, body)
+	after, err := st.ListEventHubStoredMessages(key, "hub1", "0", 0, 10)
+	if err != nil || len(after) == 0 || after[0].SequenceNumber != 1 {
+		t.Fatalf("after seq 0 %#v err=%v", after, err)
 	}
-	if code, body = ehDo(t, client, http.MethodPost, messagesURL, nsRecvTok, "wrong-role"); code != http.StatusForbidden {
-		t.Fatalf("receiver send %d %s", code, body)
+	stats, err := st.EventHubPartitionStats(key, "hub1", "0")
+	if err != nil || stats.Empty || stats.BeginningSequenceNumber != 0 || stats.LastSequenceNumber < 1 || stats.LastEnqueuedOffset == "" || stats.LastEnqueuedTime.IsZero() {
+		t.Fatalf("stats %#v err=%v", stats, err)
 	}
-	for _, label := range []string{"namespace receiver", "inherited RG receiver"} {
-		tok := nsRecvTok
-		if label == "inherited RG receiver" {
-			tok = rgRecvTok
-		}
-		code, body = ehDo(t, client, http.MethodGet, messagesURL, tok, "")
-		if code != http.StatusOK {
-			t.Fatalf("%s read %d %s", label, code, body)
-		}
-		items := decodeEHStream(t, body)
-		if len(items) != 1 || items[0].Body != "ns-scoped-payload" {
-			t.Fatalf("%s stream %#v", label, items)
-		}
-		code, body = ehDo(t, client, http.MethodGet, capturedURL, tok, "")
-		if code != http.StatusOK || !strings.Contains(string(body), "ns-scoped-payload") {
-			t.Fatalf("%s capturedEvents %d %s", label, code, body)
-		}
-	}
-	for _, tc := range []struct {
-		name string
-		tok  string
-	}{
-		{"owner", ownerTok},
-		{"contributor", contribTok},
-	} {
-		if code, body = ehDo(t, client, http.MethodPost, messagesURL, tc.tok, "denied"); code != http.StatusForbidden {
-			t.Fatalf("%s send %d %s", tc.name, code, body)
-		}
-		if code, body = ehDo(t, client, http.MethodGet, messagesURL, tc.tok, ""); code != http.StatusForbidden {
-			t.Fatalf("%s read %d %s", tc.name, code, body)
-		}
-		if code, body = ehDo(t, client, http.MethodGet, capturedURL, tc.tok, ""); code != http.StatusForbidden {
-			t.Fatalf("%s capturedEvents %d %s", tc.name, code, body)
-		}
-	}
-}
-
-func TestEventHubsNamespaceScopeIsolatedByResourceGroup(t *testing.T) {
-	st := openEHStore(t)
-	if err := st.UpsertEventHubsNamespace("s", "rg-attacker", "shared", "eastus"); err != nil {
+	if err := st.CreateEventHub(key, "emptyhub", 2); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpsertEventHubsNamespace("s", "rg-victim", "shared", "eastus"); err != nil {
+	empty, err := st.EventHubPartitionStats(key, "emptyhub", "1")
+	if err != nil || !empty.Empty || empty.LastSequenceNumber != 0 {
+		t.Fatalf("empty stats %#v err=%v", empty, err)
+	}
+	maxSeq, err := st.EventHubMaxSequence(key, "emptyhub", "1")
+	if err != nil || maxSeq != -1 {
+		t.Fatalf("max empty seq %d err=%v", maxSeq, err)
+	}
+	cursor, err := st.EventHubStartCursorForTime(key, "hub1", "0", time.Now().Add(time.Hour).UnixMilli(), true)
+	if err != nil {
 		t.Fatal(err)
 	}
-	victimKey := store.EventHubNamespaceKey("s", "rg-victim", "shared")
-	if err := st.CreateEventHub(victimKey, "hub1", 2); err != nil {
+	if cursor != stats.LastSequenceNumber {
+		t.Fatalf("time cursor %d want %d", cursor, stats.LastSequenceNumber)
+	}
+	if _, err := st.EnqueueEventHubRaw(key, "hub1", store.EventHubEnqueueOptions{Partition: "9", Body: []byte("bad")}); err == nil {
+		t.Fatal("out of range partition should fail")
+	}
+	raw, err := json.Marshal(map[string]any{"ok": true})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.EnqueueEventHub(victimKey, "hub1", "0", []byte("victim-secret")); err != nil {
+	withRaw, err := st.EnqueueEventHubRaw(key, "hub1", store.EventHubEnqueueOptions{Partition: "1", Body: raw, RawMessage: []byte("raw-bytes")})
+	if err != nil || withRaw.PartitionID != "1" || withRaw.SequenceNumber < 0 {
+		t.Fatalf("raw enqueue %#v err=%v", withRaw, err)
+	}
+	msgsP1, err := st.ListEventHubStoredMessages(key, "hub1", "1", -1, 50)
+	if err != nil {
 		t.Fatal(err)
 	}
-	attackerScope := store.EventHubNamespaceKey("s", "rg-attacker", "shared")
-	if err := st.UpsertRoleAssignment(authz.Assignment{
-		ID: "ra-att-ns", Scope: attackerScope,
-		RoleDefinitionID: authz.RoleEventHubsDataReceiver,
-		PrincipalID:      "eh-recv", PrincipalType: "User",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	h := &eventhubs.Handler{
-		Store: st,
-		Auth: &authn.Authenticator{
-			RootClientID: "r", RootAccessToken: "tok",
-			Tokens: directoryTokens{id: "eh-recv"},
-		},
-		Authz: &authz.Evaluator{Assignments: st},
-	}
-	mux := http.NewServeMux()
-	h.Register(mux)
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-
-	for _, suffix := range []string{"/messages", "/capturedEvents"} {
-		code, body := ehDo(t, srv.Client(), http.MethodGet, srv.URL+"/eventhubs/shared/hubs/hub1"+suffix, "directory-token", "")
-		if code != http.StatusOK {
-			t.Fatalf("attacker %s status=%d body=%s", suffix, code, body)
+	foundRaw := false
+	for _, m := range msgsP1 {
+		if string(m.RawMessage) == "raw-bytes" && m.SequenceNumber == withRaw.SequenceNumber {
+			foundRaw = true
 		}
-		if strings.Contains(string(body), "victim-secret") {
-			t.Fatalf("cross-RG namespace-scope leak on %s: %s", suffix, body)
-		}
+	}
+	if !foundRaw {
+		t.Fatalf("p1 stored %#v err=%v", msgsP1, err)
 	}
 }

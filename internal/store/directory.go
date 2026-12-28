@@ -91,6 +91,9 @@ const (
 )
 
 // SeedDirectory writes a small lab graph if users are empty.
+// NOCTAXRIS_AZ_DISABLE_DEFAULT_USERS skips the fixed lab-admin@lab.local and
+// lab-user@lab.local accounts (and their admin memberships) while still seeding
+// the base groups, lab application, directory roles, and root management group.
 func (s *Store) SeedDirectory(tenantID string) error {
 	var n int
 	if err := s.db.QueryRow(`SELECT COUNT(1) FROM entra_users WHERE tenant_id = ?`, tenantID).Scan(&n); err != nil {
@@ -99,6 +102,7 @@ func (s *Store) SeedDirectory(tenantID string) error {
 	if n > 0 {
 		return nil
 	}
+	seedDefaultUsers := !config.DefaultUsersDisabled()
 	now := time.Now().UTC().Format(time.RFC3339)
 	adminID := "11111111-1111-1111-1111-111111111111"
 	userID := "22222222-2222-2222-2222-222222222222"
@@ -110,48 +114,62 @@ func (s *Store) SeedDirectory(tenantID string) error {
 	gaRole := "88888888-8888-8888-8888-888888888888"
 	aaRole := "99999999-9999-9999-9999-999999999999"
 	uaRole := "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	drRole := "cccccccc-1111-1111-1111-cccccccccccc"
+	grRole := "dddddddd-1111-1111-1111-dddddddddddd"
 	mgID := SeededManagementGroupID
-	adminHash := HashUserPassword(SeededLabAdminPassword)
-	userHash := HashUserPassword(SeededLabUserPassword)
-	if _, err := s.db.Exec(`INSERT INTO entra_users (id, tenant_id, user_principal_name, display_name, mail, department, job_title, password_hash, created_at)
+	if seedDefaultUsers {
+		adminHash := HashUserPassword(SeededLabAdminPassword)
+		userHash := HashUserPassword(SeededLabUserPassword)
+		if _, err := s.db.Exec(`INSERT INTO entra_users (id, tenant_id, user_principal_name, display_name, mail, department, job_title, password_hash, created_at)
 VALUES (?,?,?,?,?,?,?,?,?), (?,?,?,?,?,?,?,?,?)`,
-		adminID, tenantID, "lab-admin@lab.local", "Lab Admin", "lab-admin@lab.local", "IT", "Administrator", adminHash, now,
-		userID, tenantID, "lab-user@lab.local", "Lab User", "lab-user@lab.local", "Engineering", "Engineer", userHash, now); err != nil {
-		return err
+			adminID, tenantID, "lab-admin@lab.local", "Lab Admin", "lab-admin@lab.local", "IT", "Administrator", adminHash, now,
+			userID, tenantID, "lab-user@lab.local", "Lab User", "lab-user@lab.local", "Engineering", "Engineer", userHash, now); err != nil {
+			return err
+		}
 	}
-	if _, err := s.db.Exec(`INSERT INTO entra_groups (id, tenant_id, display_name, mail, security_enabled, membership_rule, membership_rule_processing_state, created_at)
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO entra_groups (id, tenant_id, display_name, mail, security_enabled, membership_rule, membership_rule_processing_state, created_at)
 VALUES (?,?,?,?,1,'','',?), (?,?,?,?,1,'','On',?)`,
 		groupID, tenantID, "Lab Admins", "lab-admins@lab.local", now,
 		nestedID, tenantID, "Nested Lab", "", now); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(`INSERT INTO entra_group_members (group_id, member_id, member_type) VALUES (?,?,?), (?,?,?)`,
-		groupID, adminID, "user", groupID, nestedID, "group"); err != nil {
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO entra_group_members (group_id, member_id, member_type) VALUES (?,?,?)`,
+		groupID, nestedID, "group"); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(`INSERT INTO entra_apps (tenant_id, app_id, display_name, created_at, object_id) VALUES (?,?,?,?,?)`,
+	if seedDefaultUsers {
+		if _, err := s.db.Exec(`INSERT OR IGNORE INTO entra_group_members (group_id, member_id, member_type) VALUES (?,?,?)`,
+			groupID, adminID, "user"); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO entra_apps (tenant_id, app_id, display_name, created_at, object_id) VALUES (?,?,?,?,?)`,
 		tenantID, appID, "Lab App", now, appObj); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(`INSERT INTO entra_service_principals (id, tenant_id, app_id, display_name, created_at) VALUES (?,?,?,?,?)`,
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO entra_service_principals (id, tenant_id, app_id, display_name, created_at) VALUES (?,?,?,?,?)`,
 		spID, tenantID, appID, "Lab App", now); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(`INSERT INTO entra_directory_roles (id, tenant_id, display_name, template_id, created_at)
-VALUES (?,?,?,?,?), (?,?,?,?,?), (?,?,?,?,?)`,
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO entra_directory_roles (id, tenant_id, display_name, template_id, created_at)
+VALUES (?,?,?,?,?), (?,?,?,?,?), (?,?,?,?,?), (?,?,?,?,?), (?,?,?,?,?)`,
 		gaRole, tenantID, "Global Administrator", "62e90394-69f5-4237-9190-012177145e10", now,
 		aaRole, tenantID, "Application Administrator", "9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3", now,
-		uaRole, tenantID, "User Administrator", "fe930be7-5e62-47db-91af-98c3a49a38b1", now); err != nil {
+		uaRole, tenantID, "User Administrator", "fe930be7-5e62-47db-91af-98c3a49a38b1", now,
+		drRole, tenantID, "Directory Readers", "88d8e3e3-8f55-4a1e-953a-9b9898b8876b", now,
+		grRole, tenantID, "Global Reader", "f2ef992c-3afb-46b9-b7cf-a126ee74c451", now); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(`INSERT INTO entra_directory_role_members (role_id, member_id) VALUES (?,?)`, gaRole, adminID); err != nil {
-		return err
+	if seedDefaultUsers {
+		if _, err := s.db.Exec(`INSERT OR IGNORE INTO entra_directory_role_members (role_id, member_id) VALUES (?,?)`, gaRole, adminID); err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(`INSERT INTO entra_unified_role_assignments (id, principal_id, role_definition_id, directory_scope_id) VALUES (?,?,?,?)`,
+			uuid.NewString(), adminID, gaRole, "/"); err != nil {
+			return err
+		}
 	}
-	if _, err := s.db.Exec(`INSERT INTO entra_unified_role_assignments (id, principal_id, role_definition_id, directory_scope_id) VALUES (?,?,?,?)`,
-		uuid.NewString(), adminID, gaRole, "/"); err != nil {
-		return err
-	}
-	if _, err := s.db.Exec(`INSERT INTO management_groups (id, display_name, tenant_id, parent_id) VALUES (?,?,?, '')`,
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO management_groups (id, display_name, tenant_id, parent_id) VALUES (?,?,?, '')`,
 		mgID, "Tenant Root Group", tenantID); err != nil {
 		return err
 	}
@@ -547,7 +565,7 @@ func (s *Store) FindFIC(issuer, subject, audience string) (FederatedIdentityCred
 }
 
 // MatchFIC finds a federated credential by issuer, audience, and either exact subject or claimsMatchingExpression.
-// Lab OIDC issuers match by path (/_lab/oidc-lab or /_noctaxris-az/oidc-lab), not by host. Other issuers compare exactly.
+// Lab OIDC issuer URLs require the same scheme, host, port, and lab path; other issuers compare exactly.
 // When appObjectIDs is non-empty, only credentials whose application matches one of those ids are considered.
 func (s *Store) MatchFIC(issuer, audience string, claims map[string]any, appObjectIDs ...string) (FederatedIdentityCredential, bool, error) {
 	sub := claimString(claims, "sub")
@@ -765,27 +783,41 @@ func (s *Store) ListAppRoleAssignedTo(spID string) ([]map[string]string, error) 
 	return out, rows.Err()
 }
 
+// PutRefreshToken stores a legacy unbound refresh token (empty client binding).
+// Refresh token grants reject unbound tokens; use PutRefreshTokenForClient.
 func (s *Store) PutRefreshToken(tokenHash, principalID, audience string, exp time.Time) error {
-	_, err := s.db.Exec(`INSERT INTO refresh_tokens (token_hash, principal_id, audience, expires_at, created_at) VALUES (?,?,?,?,?)
-ON CONFLICT(token_hash) DO UPDATE SET principal_id=excluded.principal_id, audience=excluded.audience, expires_at=excluded.expires_at`,
-		tokenHash, principalID, strings.TrimSpace(audience), exp.UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339))
+	return s.PutRefreshTokenForClient(tokenHash, "", principalID, audience, exp)
+}
+
+// PutRefreshTokenForClient stores a refresh token bound to the client that received it.
+func (s *Store) PutRefreshTokenForClient(tokenHash, clientID, principalID, audience string, exp time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO refresh_tokens (token_hash, principal_id, audience, client_id, expires_at, created_at) VALUES (?,?,?,?,?,?)
+ON CONFLICT(token_hash) DO UPDATE SET principal_id=excluded.principal_id, audience=excluded.audience, client_id=excluded.client_id, expires_at=excluded.expires_at`,
+		tokenHash, principalID, strings.TrimSpace(audience), strings.TrimSpace(clientID), exp.UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339))
 	return err
 }
 
+// LookupRefreshToken returns the principal and audience for a refresh token.
 func (s *Store) LookupRefreshToken(tokenHash string, now time.Time) (principalID, audience string, ok bool, err error) {
-	var id, aud, exp string
-	err = s.db.QueryRow(`SELECT principal_id, COALESCE(audience, ''), expires_at FROM refresh_tokens WHERE token_hash = ?`, tokenHash).Scan(&id, &aud, &exp)
+	principalID, audience, _, ok, err = s.LookupRefreshTokenBinding(tokenHash, now)
+	return principalID, audience, ok, err
+}
+
+// LookupRefreshTokenBinding returns the principal, audience, and bound client id.
+func (s *Store) LookupRefreshTokenBinding(tokenHash string, now time.Time) (principalID, audience, clientID string, ok bool, err error) {
+	var id, aud, cid, exp string
+	err = s.db.QueryRow(`SELECT principal_id, COALESCE(audience, ''), COALESCE(client_id, ''), expires_at FROM refresh_tokens WHERE token_hash = ?`, tokenHash).Scan(&id, &aud, &cid, &exp)
 	if err == sql.ErrNoRows {
-		return "", "", false, nil
+		return "", "", "", false, nil
 	}
 	if err != nil {
-		return "", "", false, err
+		return "", "", "", false, err
 	}
 	t, perr := time.Parse(time.RFC3339, exp)
 	if perr == nil && now.After(t) {
-		return "", "", false, nil
+		return "", "", "", false, nil
 	}
-	return id, aud, true, nil
+	return id, aud, cid, true, nil
 }
 
 func (s *Store) PutDeviceCode(code, userCode string, exp time.Time) error {

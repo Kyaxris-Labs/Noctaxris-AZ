@@ -18,10 +18,11 @@ func (s *Service) ensureOIDCLabKey() (string, *rsa.PrivateKey, error) {
 
 func (s *Service) handleLabOIDCDiscovery(w http.ResponseWriter, r *http.Request) {
 	iss := s.labOIDCIssuerAt(s.origin(r))
+	endpointBase := strings.TrimRight(s.origin(r), "/") + s.labOIDCIssuerPath()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"issuer":                                iss,
-		"jwks_uri":                              iss + "/keys",
-		"token_endpoint":                        iss + "/token",
+		"jwks_uri":                              endpointBase + "/keys",
+		"token_endpoint":                        endpointBase + "/token",
 		"id_token_signing_alg_values_supported": []string{"RS256"},
 		"subject_types_supported":               []string{"public"},
 	})

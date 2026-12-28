@@ -159,7 +159,7 @@ func TestEventHubsAuthErrorsHubWithoutNSAndCaptureID(t *testing.T) {
 	auth(capMissNS)
 	cmr, _ := http.DefaultClient.Do(capMissNS)
 	cmr.Body.Close()
-	if cmr.StatusCode != http.StatusForbidden {
+	if cmr.StatusCode != http.StatusNotFound {
 		t.Fatalf("capture missing ns %d", cmr.StatusCode)
 	}
 }

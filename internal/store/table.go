@@ -39,6 +39,15 @@ func (s *Store) DeleteTable(account, name string) error {
 	return tx.Commit()
 }
 
+// TableExists reports whether a table exists in an account.
+func (s *Store) TableExists(account, name string) (bool, error) {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM tables WHERE account = ? AND table_name = ?`, account, name).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // ListTables returns table names for an account.
 func (s *Store) ListTables(account string) ([]string, error) {
 	rows, err := s.db.Query(`SELECT table_name FROM tables WHERE account = ? ORDER BY table_name`, account)

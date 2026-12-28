@@ -1,18 +1,18 @@
 # Architecture
 
 Noctaxris-AZ is a single Go process that serves Azure-shaped HTTP on loopback
-`:4599` and Service Bus AMQP 1.0 lite on loopback `:5672`.
+`:4599` and Service Bus / Event Hubs AMQP 1.0 on loopback AMQPS `:5671` (plus plaintext compatibility `:5672`).
 
 ```mermaid
 flowchart TB
   subgraph clients [Clients]
     SDK[Azure SDKs / az / curl]
-    AMQPC[azservicebus AMQP]
+    AMQPC[azservicebus / azure-eventhub AMQP]
   end
 
   subgraph process [noctaxris-az]
     HTTP[HTTP listener :4599]
-    AMQP[AMQP lite :5672]
+    AMQP[AMQP 1.0 AMQPS :5671]
     MW[Request ID + authn]
     REST[REST ServeMux]
     AUTHZ[RBAC evaluator]
@@ -24,7 +24,7 @@ flowchart TB
       ID[Entra / Subscriptions / RBAC]
       CRYPTO[Key Vault]
       DATA[Storage blob/queue]
-      MSG[Service Bus]
+      MSG[Service Bus / Event Hubs]
       APP[App Configuration / Functions]
       OBS[Activity Log / Monitor]
     end
@@ -40,7 +40,7 @@ flowchart TB
   end
 
   SDK -->|127.0.0.1:4599| HTTP
-  AMQPC -->|127.0.0.1:5672| AMQP
+  AMQPC -->|127.0.0.1:5671| AMQP
   HTTP --> MW
   MW --> REST
   REST --> ID

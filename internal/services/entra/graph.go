@@ -1,6 +1,8 @@
 package entra
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 
@@ -55,6 +57,7 @@ func (s *Service) mountGraph(mux *http.ServeMux) {
 		mux.HandleFunc("GET "+p+"/policies/roleManagementPolicyAssignments", s.handleGraphEmptyList)
 		mux.HandleFunc("GET "+p+"/identity/conditionalAccess/policies", s.handleGraphCAPolicies)
 		mux.HandleFunc("POST "+p+"/identity/conditionalAccess/policies", s.handleCreateCAPolicy)
+		mux.HandleFunc("POST "+p+"/directoryObjects/getByIds", s.handleDirectoryObjectsGetByIDs)
 		mux.HandleFunc("GET "+p+"/{path...}", s.handleGraphUnknown)
 		mux.HandleFunc("POST "+p+"/{path...}", s.handleGraphUnknownPost)
 	}
@@ -80,6 +83,10 @@ const seededGlobalAdministratorRoleID = "88888888-8888-8888-8888-888888888888"
 const userAdministratorTemplateID = "fe930be7-5e62-47db-91af-98c3a49a38b1"
 const seededUserAdministratorRoleID = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 const privilegedRoleAdministratorTemplateID = "e8611ab8-c189-46e8-94e1-60213ab1f814"
+const directoryReadersTemplateID = "88d8e3e3-8f55-4a1e-953a-9b9898b8876b"
+const globalReaderTemplateID = "f2ef992c-3afb-46b9-b7cf-a126ee74c451"
+const seededDirectoryReadersRoleID = "cccccccc-1111-1111-1111-cccccccccccc"
+const seededGlobalReaderRoleID = "dddddddd-1111-1111-1111-dddddddddddd"
 
 // requireGraphDirectoryWrite allows root or membership in one of the named directory roles.
 func (s *Service) requireGraphDirectoryWrite(w http.ResponseWriter, r *http.Request, roleNames ...string) bool {
@@ -113,6 +120,123 @@ func (s *Service) requireGraphDirectoryRead(w http.ResponseWriter, r *http.Reque
 		return false
 	}
 	if p.IsRoot || s.principalHasAnyDirectoryRole(p.ID) {
+		return true
+	}
+	azerrors.WriteGraph(w, http.StatusForbidden, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.")
+	return false
+}
+
+// graphApplicationReadRoles are directory roles that can read application and
+// service principal directory metadata across the tenant. Other directory roles
+// (for example User Administrator) do not grant application reads.
+var graphApplicationReadRoles = []string{
+	"Global Administrator",
+	"Application Administrator",
+	"Cloud Application Administrator",
+	"Global Reader",
+	"Directory Readers",
+}
+
+func (s *Service) graphPrincipalHasApplicationReadRole(p authn.Principal) bool {
+	return p.IsRoot || s.principalHasDirectoryRole(p.ID, graphApplicationReadRoles...)
+}
+
+// requireGraphApplicationListRead gates collection reads of applications and
+// service principals. Directory ownership is item-scoped and does not list.
+func (s *Service) requireGraphApplicationListRead(w http.ResponseWriter, r *http.Request) bool {
+	if !s.requireGraph(w, r) {
+		return false
+	}
+	p, ok := authn.PrincipalFromContext(r.Context())
+	if !ok {
+		azerrors.WriteGraph(w, http.StatusUnauthorized, "InvalidAuthenticationToken", "Access token is empty or invalid.")
+		return false
+	}
+	if s.graphPrincipalHasApplicationReadRole(p) {
+		return true
+	}
+	azerrors.WriteGraph(w, http.StatusForbidden, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.")
+	return false
+}
+
+// graphPrincipalOwnsResource reports whether the caller (or an alias of the
+// caller's app/SP) is a stored owner of any of resourceIDs.
+func (s *Service) graphPrincipalOwnsResource(principalID string, resourceIDs ...string) bool {
+	principalID = strings.TrimSpace(principalID)
+	if principalID == "" {
+		return false
+	}
+	candidates := s.directoryPrincipalIDs(principalID)
+	for _, rid := range resourceIDs {
+		rid = strings.TrimSpace(rid)
+		if rid == "" {
+			continue
+		}
+		owners, err := s.Store.ListOwners(rid)
+		if err != nil {
+			continue
+		}
+		for _, owner := range owners {
+			for _, oid := range s.directoryPrincipalIDs(owner) {
+				for _, cid := range candidates {
+					if oid != "" && oid == cid {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// graphPrincipalIsSP reports whether the caller is the service principal or
+// application that owns sp.
+func (s *Service) graphPrincipalIsSP(principalID string, sp store.DirectoryServicePrincipal) bool {
+	for _, cid := range s.directoryPrincipalIDs(principalID) {
+		if cid != "" && (cid == sp.ID || cid == sp.AppID) {
+			return true
+		}
+	}
+	return false
+}
+
+// requireGraphApplicationItemRead gates application reads by directory role or
+// application ownership.
+func (s *Service) requireGraphApplicationItemRead(w http.ResponseWriter, r *http.Request, resourceIDs ...string) bool {
+	if !s.requireGraph(w, r) {
+		return false
+	}
+	p, ok := authn.PrincipalFromContext(r.Context())
+	if !ok {
+		azerrors.WriteGraph(w, http.StatusUnauthorized, "InvalidAuthenticationToken", "Access token is empty or invalid.")
+		return false
+	}
+	if s.graphPrincipalHasApplicationReadRole(p) || s.graphPrincipalOwnsResource(p.ID, resourceIDs...) {
+		return true
+	}
+	azerrors.WriteGraph(w, http.StatusForbidden, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.")
+	return false
+}
+
+// requireGraphServicePrincipalItemRead gates service principal reads by
+// directory role, ownership, or the service principal's own identity.
+func (s *Service) requireGraphServicePrincipalItemRead(w http.ResponseWriter, r *http.Request, sp store.DirectoryServicePrincipal, extraIDs ...string) bool {
+	if !s.requireGraph(w, r) {
+		return false
+	}
+	p, ok := authn.PrincipalFromContext(r.Context())
+	if !ok {
+		azerrors.WriteGraph(w, http.StatusUnauthorized, "InvalidAuthenticationToken", "Access token is empty or invalid.")
+		return false
+	}
+	if s.graphPrincipalHasApplicationReadRole(p) || s.graphPrincipalIsSP(p.ID, sp) {
+		return true
+	}
+	ids := append([]string{sp.ID, sp.AppID}, extraIDs...)
+	if obj, appID, _, found, _ := s.Store.ResolveEntraApp(s.appTenant(), sp.AppID); found {
+		ids = append(ids, obj, appID)
+	}
+	if s.graphPrincipalOwnsResource(p.ID, ids...) {
 		return true
 	}
 	azerrors.WriteGraph(w, http.StatusForbidden, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.")
@@ -194,6 +318,12 @@ func directoryRoleNameMatches(role store.DirectoryRole, want map[string]struct{}
 		return ok
 	case privilegedRoleAdministratorTemplateID:
 		_, ok := want["privileged role administrator"]
+		return ok
+	case directoryReadersTemplateID, seededDirectoryReadersRoleID:
+		_, ok := want["directory readers"]
+		return ok
+	case globalReaderTemplateID, seededGlobalReaderRoleID:
+		_, ok := want["global reader"]
 		return ok
 	}
 	if role.ID == seededGlobalAdministratorRoleID {
@@ -400,6 +530,77 @@ func (s *Service) isApplicationAdministrator(principalID string) bool {
 	return false
 }
 
+func (s *Service) handleDirectoryObjectsGetByIDs(w http.ResponseWriter, r *http.Request) {
+	if !s.requireGraphDirectoryRead(w, r) {
+		return
+	}
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+		azerrors.WriteGraph(w, http.StatusBadRequest, "Request_BadRequest", "invalid JSON body")
+		return
+	}
+	items := make([]map[string]any, 0, len(body.IDs))
+	for _, raw := range body.IDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if u, ok, err := s.Store.GetDirectoryUser(id); err == nil && ok {
+			items = append(items, map[string]any{
+				"@odata.type":       "#microsoft.graph.user",
+				"id":                u.ID,
+				"displayName":       u.DisplayName,
+				"userPrincipalName": u.UserPrincipalName,
+				"mail":              u.Mail,
+			})
+			continue
+		}
+		if sp, ok, err := s.Store.GetServicePrincipal(id); err == nil && ok {
+			items = append(items, map[string]any{
+				"@odata.type":           "#microsoft.graph.servicePrincipal",
+				"id":                    sp.ID,
+				"appId":                 sp.AppID,
+				"displayName":           sp.DisplayName,
+				"servicePrincipalNames": []string{sp.AppID},
+			})
+			continue
+		}
+		if row, ok, err := s.Store.GetEntraApp(s.appTenant(), id); err == nil && ok {
+			objID := row.ObjectID
+			if objID == "" {
+				objID = row.AppID
+			}
+			items = append(items, map[string]any{
+				"@odata.type": "#microsoft.graph.application",
+				"id":          objID,
+				"appId":       row.AppID,
+				"displayName": row.DisplayName,
+			})
+			continue
+		}
+		if g, ok, err := s.Store.GetDirectoryGroup(id); err == nil && ok {
+			items = append(items, map[string]any{
+				"@odata.type": "#microsoft.graph.group",
+				"id":          g.ID,
+				"displayName": g.DisplayName,
+				"mail":        g.Mail,
+			})
+			continue
+		}
+		if d, ok, err := s.Store.GetDevice(id); err == nil && ok {
+			items = append(items, map[string]any{
+				"@odata.type": "#microsoft.graph.device",
+				"id":          d.ID,
+				"displayName": d.DisplayName,
+				"deviceId":    d.DeviceID,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"value": items})
+}
+
 func (s *Service) handleGraphEmptyList(w http.ResponseWriter, r *http.Request) {
 	if !s.requireGraph(w, r) {
 		return
@@ -580,13 +781,39 @@ func (s *Service) handleGraphGroupMembers(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Service) handleGraphOwners(w http.ResponseWriter, r *http.Request) {
-	if !s.requireGraphDirectoryRead(w, r) {
+	if !s.requireGraph(w, r) {
 		return
 	}
 	id, ok := s.ownerTarget(r)
 	if !ok {
 		azerrors.WriteGraph(w, http.StatusNotFound, "Request_ResourceNotFound", "Resource not found")
 		return
+	}
+	path := r.URL.Path
+	switch {
+	case strings.Contains(path, "/applications/") || strings.Contains(path, "/applications("):
+		if !s.requireGraphApplicationItemRead(w, r, id) {
+			return
+		}
+	case strings.Contains(path, "/servicePrincipals/") || strings.Contains(path, "/servicePrincipals("):
+		sp, found, err := s.Store.GetServicePrincipal(id)
+		if err != nil {
+			azerrors.WriteGraph(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+			return
+		}
+		if !found {
+			p, ok := authn.PrincipalFromContext(r.Context())
+			if !ok || !s.graphPrincipalHasApplicationReadRole(p) {
+				azerrors.WriteGraph(w, http.StatusForbidden, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.")
+				return
+			}
+		} else if !s.requireGraphServicePrincipalItemRead(w, r, sp) {
+			return
+		}
+	default:
+		if !s.requireGraphDirectoryRead(w, r) {
+			return
+		}
 	}
 	owners, err := s.Store.ListOwners(id)
 	if err != nil {
@@ -601,7 +828,7 @@ func (s *Service) handleGraphOwners(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleGraphSPs(w http.ResponseWriter, r *http.Request) {
-	if !s.requireGraph(w, r) {
+	if !s.requireGraphApplicationListRead(w, r) {
 		return
 	}
 	list, err := s.Store.ListServicePrincipals(s.appTenant())
@@ -620,9 +847,25 @@ func (s *Service) handleGraphSP(w http.ResponseWriter, r *http.Request) {
 	if !s.requireGraph(w, r) {
 		return
 	}
-	sp, ok, err := s.Store.GetServicePrincipal(r.PathValue("id"))
-	if err != nil || !ok {
+	p, ok := authn.PrincipalFromContext(r.Context())
+	if !ok {
+		azerrors.WriteGraph(w, http.StatusUnauthorized, "InvalidAuthenticationToken", "Access token is empty or invalid.")
+		return
+	}
+	sp, found, err := s.Store.GetServicePrincipal(r.PathValue("id"))
+	if err != nil {
+		azerrors.WriteGraph(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return
+	}
+	if !found {
+		if !s.graphPrincipalHasApplicationReadRole(p) {
+			azerrors.WriteGraph(w, http.StatusForbidden, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.")
+			return
+		}
 		azerrors.WriteGraph(w, http.StatusNotFound, "Request_ResourceNotFound", "servicePrincipal not found")
+		return
+	}
+	if !s.requireGraphServicePrincipalItemRead(w, r, sp) {
 		return
 	}
 	writeJSON(w, http.StatusOK, spJSON(sp))
@@ -632,7 +875,26 @@ func (s *Service) handleAppRoleAssignedTo(w http.ResponseWriter, r *http.Request
 	if !s.requireGraph(w, r) {
 		return
 	}
-	rows, err := s.Store.ListAppRoleAssignedTo(r.PathValue("id"))
+	p, ok := authn.PrincipalFromContext(r.Context())
+	if !ok {
+		azerrors.WriteGraph(w, http.StatusUnauthorized, "InvalidAuthenticationToken", "Access token is empty or invalid.")
+		return
+	}
+	id := r.PathValue("id")
+	if !s.graphPrincipalHasApplicationReadRole(p) {
+		sp, found, err := s.Store.GetServicePrincipal(id)
+		if err != nil {
+			azerrors.WriteGraph(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+			return
+		}
+		if !found || !s.requireGraphServicePrincipalItemRead(w, r, sp) {
+			if !found {
+				azerrors.WriteGraph(w, http.StatusForbidden, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.")
+			}
+			return
+		}
+	}
+	rows, err := s.Store.ListAppRoleAssignedTo(id)
 	if err != nil {
 		azerrors.WriteGraph(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return

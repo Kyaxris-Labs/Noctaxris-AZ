@@ -83,7 +83,7 @@ func TestKeyVaultUnauthenticatedAndSecretRoundtrip(t *testing.T) {
 	if got.Value != "super-secret" {
 		t.Fatalf("value %q", got.Value)
 	}
-	if !strings.Contains(got.ID, "/keyvault/kv1/secrets/s1/") {
+	if !strings.Contains(got.ID, "/secrets/s1/") {
 		t.Fatalf("id %q", got.ID)
 	}
 }

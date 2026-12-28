@@ -7,14 +7,45 @@ import "strings"
 // to `resourceGroups`, which is the casing used in Azure resource IDs and in
 // nested provider routes. Go's ServeMux is case-sensitive; ARM is not.
 func canonicalizeARMPath(path string) string {
-	if path == "" || !strings.Contains(strings.ToLower(path), "resourcegroups") {
+	lower := strings.ToLower(path)
+	if path == "" || (!strings.Contains(lower, "resourcegroups") &&
+		!strings.Contains(lower, "authorizationrules") &&
+		!strings.Contains(lower, "consumergroups") &&
+		!strings.Contains(lower, "eventhubs") &&
+		!strings.Contains(lower, "microsoft.eventhub") &&
+		!strings.Contains(lower, "microsoft.authorization") &&
+		!strings.Contains(lower, "roledefinitions") &&
+		!strings.Contains(lower, "roleassignments")) {
 		return path
 	}
 	parts := strings.Split(path, "/")
 	changed := false
 	for i, p := range parts {
-		if strings.EqualFold(p, "resourcegroups") && p != "resourceGroups" {
+		pl := strings.ToLower(p)
+		switch {
+		case pl == "resourcegroups" && p != "resourceGroups":
 			parts[i] = "resourceGroups"
+			changed = true
+		case pl == "authorizationrules" && p != "authorizationRules":
+			parts[i] = "authorizationRules"
+			changed = true
+		case pl == "consumergroups" && p != "consumergroups":
+			parts[i] = "consumergroups"
+			changed = true
+		case pl == "eventhubs" && p != "eventhubs":
+			parts[i] = "eventhubs"
+			changed = true
+		case pl == "microsoft.eventhub" && p != "Microsoft.EventHub":
+			parts[i] = "Microsoft.EventHub"
+			changed = true
+		case pl == "microsoft.authorization" && p != "Microsoft.Authorization":
+			parts[i] = "Microsoft.Authorization"
+			changed = true
+		case pl == "roledefinitions" && p != "roleDefinitions":
+			parts[i] = "roleDefinitions"
+			changed = true
+		case pl == "roleassignments" && p != "roleAssignments":
+			parts[i] = "roleAssignments"
 			changed = true
 		}
 	}

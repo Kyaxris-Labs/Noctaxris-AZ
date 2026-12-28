@@ -34,6 +34,7 @@ func TestDataPlaneOnBehalfOfAudiences(t *testing.T) {
 	switched := tokenPOST(t, mux, tokenPath(), url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {vaultRefresh},
+		"client_id":     {onBehalfClientID},
 		"scope":         {authn.AudienceStorage + "/.default"},
 	}.Encode())
 	if switched.Code != http.StatusBadRequest || oauthError(t, switched) != "invalid_grant" {
@@ -46,6 +47,7 @@ func TestDataPlaneOnBehalfOfAudiences(t *testing.T) {
 	kept := tokenPOST(t, mux, tokenPath(), url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {vaultRefresh},
+		"client_id":     {onBehalfClientID},
 	}.Encode())
 	if kept.Code != http.StatusOK {
 		t.Fatalf("vault refresh without scope: %d %s", kept.Code, kept.Body.String())
@@ -57,6 +59,7 @@ func TestDataPlaneOnBehalfOfAudiences(t *testing.T) {
 	armSwitch := tokenPOST(t, mux, tokenPath(), url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {armRefresh},
+		"client_id":     {"lab-client"},
 		"scope":         {authn.AudienceVault + "/.default"},
 	}.Encode())
 	if armSwitch.Code != http.StatusBadRequest || oauthError(t, armSwitch) != "invalid_grant" {
@@ -191,6 +194,7 @@ func TestOnBehalfOfScopeResourceDoesNotSmuggle(t *testing.T) {
 		"grant_type":          {grantJWTBearer()},
 		"requested_token_use": {"on_behalf_of"},
 		"assertion":           {armAccess},
+		"client_id":           {onBehalfClientID},
 		"scope":               {authn.AudienceVault + " " + authn.AudienceGraph + "/.default"},
 		"resource":            {authn.AudienceGraph},
 	}.Encode())
@@ -241,11 +245,14 @@ func replaceJWTPayload(t *testing.T, token string, claims map[string]any) string
 	return strings.Join(parts, ".")
 }
 
+const onBehalfClientID = "lab-obo-client"
+
 func onBehalfValues(assertion, audienceKey, audienceValue string) url.Values {
 	form := url.Values{
 		"grant_type":          {grantJWTBearer()},
 		"requested_token_use": {"on_behalf_of"},
 		"assertion":           {assertion},
+		"client_id":           {onBehalfClientID},
 	}
 	if audienceKey != "" {
 		form.Set(audienceKey, audienceValue)
@@ -265,6 +272,7 @@ func directoryUserToken(t *testing.T, mux http.Handler, scope, wantAud string) (
 		"grant_type": {"password"},
 		"username":   {"lab-user@lab.local"},
 		"password":   {store.SeededLabUserPassword},
+		"client_id":  {"lab-client"},
 		"scope":      {scope},
 	}.Encode())
 	if rec.Code != http.StatusOK {
@@ -314,15 +322,7 @@ func assertOnBehalfRejected(t *testing.T, mux http.Handler, assertion, audienceK
 }
 
 func onBehalfForm(assertion, audienceKey, audienceValue string) string {
-	form := url.Values{
-		"grant_type":          {grantJWTBearer()},
-		"requested_token_use": {"on_behalf_of"},
-		"assertion":           {assertion},
-	}
-	if audienceKey != "" {
-		form.Set(audienceKey, audienceValue)
-	}
-	return form.Encode()
+	return onBehalfValues(assertion, audienceKey, audienceValue).Encode()
 }
 
 func grantJWTBearer() string {

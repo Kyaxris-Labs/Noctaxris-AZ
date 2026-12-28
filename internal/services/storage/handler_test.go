@@ -426,6 +426,15 @@ func applySAS(r *http.Request, accountKey, sp, se string) {
 	q := r.URL.Query()
 	q.Set("sp", sp)
 	q.Set("se", se)
+	q.Set("sv", "2020-12-06")
+	if strings.HasPrefix(r.URL.Path, "/blob/") {
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if len(parts) >= 4 {
+			q.Set("sr", "b")
+		} else {
+			q.Set("sr", "c")
+		}
+	}
 	r.URL.RawQuery = q.Encode()
 	sts := authn.StorageSASStringToSign(r)
 	raw, err := base64.StdEncoding.DecodeString(accountKey)

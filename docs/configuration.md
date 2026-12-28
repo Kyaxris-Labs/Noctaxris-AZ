@@ -5,7 +5,9 @@ All settings use the `NOCTAXRIS_AZ_*` prefix.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `NOCTAXRIS_AZ_LISTEN` | `127.0.0.1:4599` | API bind address (HTTPS when TLS is on) |
-| `NOCTAXRIS_AZ_AMQP_LISTEN` | `127.0.0.1:5672` | Service Bus AMQP lite bind |
+| `NOCTAXRIS_AZ_AMQP_LISTEN` | `127.0.0.1:5672` | Plaintext AMQP compatibility listener (`off` disables) |
+| `NOCTAXRIS_AZ_AMQPS_LISTEN` | `127.0.0.1:5671` | Service Bus and Event Hubs AMQP 1.0 over TLS listener (SASL/CBS, lab CA cert; `off` disables) |
+| `NOCTAXRIS_AZ_AMQP_CONTAINER_ID` | empty | Override the AMQP Open container id (default selects `servicebus` or `eventhubs` from the client family) |
 | `NOCTAXRIS_AZ_DATA_ROOT` | `/var/lib/noctaxris-az` | SQLite + object blobs + audit |
 | `NOCTAXRIS_AZ_MASTER_KEY_FILE` | sibling `…-secrets/master.key` | 32-byte ChaCha20-Poly1305 key path (outside data root) |
 | `NOCTAXRIS_AZ_TLS_CERT` | empty | Optional TLS certificate PEM (pair with `NOCTAXRIS_AZ_TLS_KEY`) |
@@ -28,11 +30,13 @@ All settings use the `NOCTAXRIS_AZ_*` prefix.
 | `NOCTAXRIS_AZ_LOGS_INJECT` | unset / false | Enable `POST /_noctaxris-az/lab/logs:inject` and `POST /loganalytics/{workspace}/ingest/{table}`. Bearer root. Default off returns AccessDenied. |
 | `NOCTAXRIS_AZ_DEFENDER_INJECT` | unset / false | Enable `POST /_noctaxris-az/lab/securityAssessments:inject` into ARG `SecurityResources`. Bearer root. Default off returns AccessDenied. |
 | `NOCTAXRIS_AZ_STRIP_PRODUCT` | unset / false | When `1` or `true`, expose only `/_lab/health`, `/_lab/ready`, and `/_lab/version` (product `/_noctaxris-az/health|ready|version` are not registered), print the lab OIDC issuer as `/_lab/oidc-lab` (both `/_lab/oidc-lab` and `/_noctaxris-az/oidc-lab` stay registered for back-compat), use generic `Lab` display names for subscription/tenant/Graph/AAD/SOAP, and mint the lab CA as `Lab CA` / Org `Lab` unless `NOCTAXRIS_AZ_CA_CN` or `NOCTAXRIS_AZ_CA_ORG` is set. Those two variables override the CA common name and organization whether or not strip mode is on. Default keeps `/_noctaxris-az/health|ready|version`, lab OIDC issuer `/_noctaxris-az/oidc-lab`, display name `Noctaxris-AZ Lab`, and CA `Noctaxris-AZ Lab CA` / Org `Noctaxris-AZ`. Recreate the data root (or subscription row) to refresh seeded display names. Binary `healthcheck` follows the same ready path. |
+| `NOCTAXRIS_AZ_DISABLE_DEFAULT_USERS` | unset / false | When `1` or `true`, `SeedDirectory` does not seed the fixed `lab-admin@lab.local` (`LabAdmin!Pass1`) or `lab-user@lab.local` (`LabUser!Pass1`) users or their group/role memberships. Base groups, the Lab App, directory roles, and the root management group still seed; `POST …/lab/subscriptions:seedStandalone` suite users still work. Does not delete users from an existing data root. `NOCTAXRIS_AZ_SEED_DEFAULT_USERS=0|false|no|off` (or bare `SEED_DEFAULT_USERS=0`) is an equivalent alias. |
+| `NOCTAXRIS_AZ_LAB_OIDC_ISSUER` | empty | Pins the lab OIDC issuer identity URL, for example `https://ci.northbeam.dev/_lab/oidc-lab`. Must be an `http(s)` URL whose path is `/_lab/oidc-lab` or `/_noctaxris-az/oidc-lab`. Discovery `issuer` and every minted lab OIDC assertion `iss` use this exact value regardless of the request Host. Discovered `token_endpoint` / `jwks_uri` stay on the request origin with the issuer path so local clients can reach them. FIC matching requires the same scheme, host, port, and lab path (trailing slash and default port normalize). |
 | `NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR` | empty | Comma-separated CIDRs. A peer address inside one of them may mint IMDS tokens, in addition to loopback and link-local. Empty keeps that peer rule. A bare IP (no prefix) or any other invalid entry fails startup. A CIDR that matches every address is rejected at startup. The check uses `RemoteAddr`, not the `Host` header. Private ranges are not trusted unless a prefix lists them. |
 
 ## HTTP auth
 
-Discovery, JWKS, token, device code, `POST /device`, lab OIDC discovery/JWKS/token (`/_noctaxris-az/oidc-lab/*` and `/_lab/oidc-lab/*`, intentional public WIF assertion mint; discovery `issuer` follows strip-product), health/ready/version (`/_noctaxris-az/…` by default, or `/_lab/…` when `NOCTAXRIS_AZ_STRIP_PRODUCT=1`), lab CA PEM (`/_noctaxris-az/ca.pem` or `/_lab/ca.pem`), anonymous `GET /metadata/endpoints`, and IMDS token skip Bearer. IMDS still requires `Metadata: true`, a known managed identity, and a loopback or link-local peer (RFC1918 peers are denied even when Host is the metadata address). `POST /provisioningwebservice.svc` does not skip Bearer; send a directory Bearer (`aud` `https://graph.microsoft.com` or `https://graph.windows.net`). Graph rejects tokens whose `aud` is ARM (`https://management.azure.com`, `https://management.core.windows.net`) or the token `iss`. ARM control-plane routes reject Graph `aud` (HTTP 403 `InvalidAuthenticationTokenAudience`). Key Vault data plane requires vault `aud` (`https://vault.azure.net`) plus data-plane RBAC. Storage `/blob|/queue|/table` skip the global Bearer envelope when the request already has `SharedKey` or SAS so handlers verify HMAC; Entra Bearer on those paths needs storage `aud` plus Storage Blob / Queue / Table data roles (Owner/Contributor alone do not authorize). Event Hubs HTTP send/read and the retained stream listing (`/messages` and the `capturedEvents` alias) accept root or Event Hubs Data Sender / Receiver / Data Owner at namespace scope. Graph and SOAP do not require ARM `aud`. Root Bearer skips audience. Cloud-hosts TLS (`NOCTAXRIS_AZ_CLOUD_HOSTS=1`) enforces Host/SNI against the AzureCloud lab SAN list.
+Discovery, JWKS, token, device code, `POST /device`, lab OIDC discovery/JWKS/token (`/_noctaxris-az/oidc-lab/*` and `/_lab/oidc-lab/*`, intentional public WIF assertion mint; discovery `issuer` follows strip-product), health/ready/version (`/_noctaxris-az/…` by default, or `/_lab/…` when `NOCTAXRIS_AZ_STRIP_PRODUCT=1`), lab CA PEM (`/_noctaxris-az/ca.pem` or `/_lab/ca.pem`), anonymous `GET /metadata/endpoints`, and IMDS token skip Bearer. IMDS still requires `Metadata: true`, a known managed identity, and a loopback or link-local peer (RFC1918 peers are denied even when Host is the metadata address). `POST /provisioningwebservice.svc` does not skip Bearer; send a directory Bearer (`aud` `https://graph.microsoft.com` or `https://graph.windows.net`). Graph rejects tokens whose `aud` is ARM (`https://management.azure.com`, `https://management.core.windows.net`) or the token `iss`. ARM control-plane routes reject Graph `aud` (HTTP 403 `InvalidAuthenticationTokenAudience`). Key Vault data plane requires vault `aud` (`https://vault.azure.net`) plus data-plane RBAC. Storage `/blob|/queue|/table` skip the global Bearer envelope when the request already has `SharedKey` or SAS so handlers verify HMAC; Entra Bearer on those paths needs storage `aud` plus Storage Blob / Queue / Table data roles (Owner/Contributor alone do not authorize). Event Hubs data plane runs over AMQP with CBS `put-token` (SAS rules, or AAD JWT strictly `https://eventhubs.azure.net` plus Event Hubs Data Sender / Receiver / Data Owner at namespace scope; namespace `disableLocalAuth` blocks SAS). Legacy Event Hubs HTTP `/messages` and `/capturedEvents` routes are internal root-only seed shims, not a player data-plane surface. Graph and SOAP do not require ARM `aud`. Root Bearer skips audience. Cloud-hosts TLS (`NOCTAXRIS_AZ_CLOUD_HOSTS=1`) enforces Host/SNI against the AzureCloud lab SAN list.
 
 Azure CLI and azure-core based SDKs refuse Bearer tokens over cleartext HTTP. Prefer `NOCTAXRIS_AZ_TLS_AUTO=1` (or explicit `NOCTAXRIS_AZ_TLS_CERT` / `NOCTAXRIS_AZ_TLS_KEY`), set `NOCTAXRIS_AZ_PUBLIC_URL` to the HTTPS origin clients use, download the lab CA from `GET …/ca.pem`, and trust it before `az cloud register` / `az login`.
 
@@ -48,7 +52,7 @@ When `docker/compose.yaml` is present it typically sets:
 - `NOCTAXRIS_AZ_PUBLIC_URL=https://127.0.0.1:4599`
 - `NOCTAXRIS_AZ_DATA_ROOT=/var/lib/noctaxris-az`
 - `NOCTAXRIS_AZ_MASTER_KEY_FILE=/var/lib/noctaxris-az-secrets/master.key`
-- Host publish `127.0.0.1:4599:4599` and `127.0.0.1:5672:5672` (AMQP lite always published on stock Compose)
+- Host publish `127.0.0.1:4599:4599`, `127.0.0.1:5671:5671` (AMQPS), and `127.0.0.1:5672:5672` (plaintext AMQP compatibility)
 - Volumes: data + secrets
 - `read_only: true` and `tmpfs: /tmp`
 - No `docker.sock`
@@ -64,11 +68,12 @@ Stock Compose and the TLS-auto path use `https://127.0.0.1:4599`. Cleartext `htt
 | Client | How to point at the lab |
 |--------|-------------------------|
 | curl / raw HTTPS | `https://127.0.0.1:4599` + lab CA (`/_noctaxris-az/ca.pem`) + `Authorization: Bearer <token>` |
-| Azure CLI | Trust the lab CA, then `az cloud register` against `https://127.0.0.1:4599` (resource-manager, active-directory, microsoft-graph). Prefer discovery via anonymous `/metadata/endpoints`, or pass `--skip-endpoint-discovery` with explicit endpoints. Login with a seeded app registration secret: `az login --service-principal -u <appId> -p <secret> --tenant <tenant>` |
-| Az PowerShell | `Add-AzEnvironment` with HTTPS endpoints, then `Connect-AzAccount -Environment ... -ServicePrincipal ...` |
+| Azure CLI | Trust the lab CA, run `az config set core.instance_discovery=false` (MSAL skips the login.microsoftonline.com discovery probe for the custom authority host), then `az cloud register` against `https://127.0.0.1:4599` (resource-manager, active-directory, microsoft-graph). Prefer discovery via anonymous `/metadata/endpoints`, or pass `--skip-endpoint-discovery` with explicit endpoints. Login with a seeded app registration secret: `az login --service-principal -u <appId> -p <secret> --tenant <tenant>` |
+| Az PowerShell | Trust the lab CA (or use the Host/SNI mode), `Add-AzEnvironment` with HTTPS endpoints, then `Connect-AzAccount -Environment ... -ServicePrincipal -Credential ... -Tenant ...`. Set `Update-AzConfig -DisableInstanceDiscovery $true` to skip the external instance-discovery timeout. |
 | Storage SDK | account endpoint `https://127.0.0.1:4599/blob/{account}` (Shared Key HMAC, SAS HMAC with `se`/`sp`, or Entra Bearer + Storage data roles) |
 | Key Vault SDK | vault base `https://127.0.0.1:4599/keyvault/{name}` + Bearer |
-| Service Bus | AMQP `amqp://127.0.0.1:5672` (stock Compose always publishes this port) with signed SAS on attach; HTTP messages need Service Bus `aud` + data roles |
+| Service Bus | AMQPS `amqps://127.0.0.1:5671` (SASL ANONYMOUS + CBS `put-token`, lab CA trust) for official `azure-servicebus`; plaintext `amqp://127.0.0.1:5672` fallback; SAS policies enforce entity scope and Send/Listen/Manage rights; HTTP messages need Service Bus `aud` + data roles |
+| Event Hubs | AMQPS `amqps://127.0.0.1:5671` (shared multiplex listener; SAS rules or AAD `https://eventhubs.azure.net` with Data Sender/Receiver/Owner, lab CA trust) for official `azure-eventhub`; plaintext `amqp://127.0.0.1:5672` fallback with `UseDevelopmentEmulator=true`; `$Default` and named consumer groups; retained non-destructive reads |
 | App Configuration | data plane `https://127.0.0.1:4599/appconfig/{store}` + Bearer |
 | Functions mock invoke | `POST https://127.0.0.1:4599/functions/{name}/invoke` + Bearer |
 | Monitor / Activity Log | ARM paths under `/subscriptions/.../providers/Microsoft.Insights/...` + Bearer |
@@ -78,15 +83,20 @@ Stock Compose and the TLS-auto path use `https://127.0.0.1:4599`. Cleartext `htt
 
 ## Official CLI and PowerShell recipes
 
-Learn flag names: `az cloud register` uses `--endpoint-resource-manager`, `--endpoint-active-directory`, `--endpoint-microsoft-graph-resource-id`, `--skip-endpoint-discovery`. Az.Accounts uses `-ResourceManagerEndpoint`, `-ActiveDirectoryEndpoint`, `-MicrosoftGraphUrl`, `-MicrosoftGraphEndpointResourceId`. Microsoft.Graph uses `-AzureADEndpoint` and `-GraphEndpoint`.
+Learn flag names: `az cloud register` uses `--endpoint-resource-manager`, `--endpoint-active-directory`, `--endpoint-microsoft-graph-resource-id`, `--skip-endpoint-discovery`. Az.Accounts uses `-ResourceManagerEndpoint`, `-ActiveDirectoryEndpoint`, `-ActiveDirectoryServiceEndpointResourceId`, `-MicrosoftGraphUrl`, `-MicrosoftGraphEndpointResourceId`, `-GraphEndpoint`, `-GraphAudience`. Microsoft.Graph uses `-AzureADEndpoint` and `-GraphEndpoint`.
 
 ```bash
-curl -fsS -o lab-ca.pem https://127.0.0.1:4599/_noctaxris-az/ca.pem
-# trust lab-ca.pem in the OS / REQUESTS_CA_BUNDLE / SSL_CERT_FILE as appropriate
+curl -fsS -o lab-ca.crt https://127.0.0.1:4599/_noctaxris-az/ca.pem
+# trust lab-ca.crt in the OS / REQUESTS_CA_BUNDLE / SSL_CERT_FILE as appropriate
+export REQUESTS_CA_BUNDLE="$PWD/lab-ca.crt"
 
+# Custom authority hosts need instance discovery off; otherwise MSAL probes
+# login.microsoftonline.com before falling back.
+az config set core.instance_discovery=false
 az cloud register -n NoctaxrisAZ \
   --endpoint-resource-manager https://127.0.0.1:4599 \
   --endpoint-active-directory https://127.0.0.1:4599 \
+  --endpoint-active-directory-resource-id https://management.azure.com/ \
   --endpoint-microsoft-graph-resource-id https://127.0.0.1:4599
 az cloud set -n NoctaxrisAZ
 # Prefer a seeded app registration + secret (durable session) over a static one-hour JWT:
@@ -94,11 +104,19 @@ az cloud set -n NoctaxrisAZ
 ```
 
 ```powershell
+# Trust the lab CA in the CurrentUser Root store for the session's OS TLS stack.
+# Import-Certificate works interactively; on non-interactive Windows hosts use
+#   certutil -user -addstore Root .\lab-ca.crt
+$ca = Import-Certificate -FilePath .\lab-ca.crt -CertStoreLocation Cert:\CurrentUser\Root
+Update-AzConfig -DisableInstanceDiscovery $true
 Add-AzEnvironment -Name NoctaxrisAZ `
   -ResourceManagerEndpoint https://127.0.0.1:4599 `
   -ActiveDirectoryEndpoint https://127.0.0.1:4599/ `
+  -ActiveDirectoryServiceEndpointResourceId https://management.azure.com/ `
   -MicrosoftGraphUrl https://127.0.0.1:4599 `
-  -MicrosoftGraphEndpointResourceId https://127.0.0.1:4599
+  -MicrosoftGraphEndpointResourceId https://127.0.0.1:4599 `
+  -GraphEndpoint https://127.0.0.1:4599 `
+  -GraphAudience https://127.0.0.1:4599
 Connect-AzAccount -Environment NoctaxrisAZ -ServicePrincipal `
   -ApplicationId $AppId -Credential $SecretCredential -Tenant $TenantId
 

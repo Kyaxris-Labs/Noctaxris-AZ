@@ -35,13 +35,20 @@ func (s *Server) registerData() {
 	}).Register(s.mux)
 
 	(&servicebus.Handler{
-		Store:          s.store,
-		Auth:           s.authn,
-		Authz:          s.authz,
-		AMQPListenAddr: s.cfg.AMQPListenAddr,
+		Store:           s.store,
+		Auth:            s.authn,
+		Authz:           s.authz,
+		AMQPListenAddr:  s.cfg.AMQPListenAddr,
+		AMQPSListenAddr: s.cfg.AMQPSListenAddr,
 	}).Register(s.mux)
 
-	(&eventhubs.Handler{Store: s.store, Auth: s.authn, Authz: s.authz}).Register(s.mux)
+	(&eventhubs.Handler{
+		Store:           s.store,
+		Auth:            s.authn,
+		Authz:           s.authz,
+		AMQPListenAddr:  s.cfg.AMQPListenAddr,
+		AMQPSListenAddr: s.cfg.AMQPSListenAddr,
+	}).Register(s.mux)
 	(&eventgrid.Handler{Store: s.store, Auth: s.authn, Authz: s.authz}).Register(s.mux)
 	(&cosmos.Handler{Store: s.store, Auth: s.authn, Authz: s.authz}).Register(s.mux)
 	(&azuresql.Handler{Store: s.store, Auth: s.authn, Authz: s.authz}).Register(s.mux)

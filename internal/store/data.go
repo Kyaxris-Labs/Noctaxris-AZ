@@ -680,7 +680,7 @@ func (s *Store) DequeueSB(namespace, queue string) (body []byte, ok bool, err er
 	var id int64
 	err = tx.QueryRow(`
 SELECT id, body FROM servicebus_messages
-WHERE namespace = ? AND queue = ?
+WHERE namespace = ? AND queue = ? AND dead_letter = 0 AND state = 'active'
 ORDER BY id ASC LIMIT 1`, namespace, queue).Scan(&id, &body)
 	if err == sql.ErrNoRows {
 		return nil, false, nil

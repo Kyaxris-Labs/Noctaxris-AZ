@@ -69,31 +69,66 @@ func TestRewriteLoopbackOrigin(t *testing.T) {
 	}
 }
 
-func TestLabOIDCIssuersMatchByPath(t *testing.T) {
-	loop := "http://127.0.0.1:4599/_lab/oidc-lab"
-	pub := "https://203.0.113.10:59991/_lab/oidc-lab"
-	if !LabOIDCIssuersMatch(loop, pub) || !LabOIDCIssuersMatch(pub, loop) {
-		t.Fatal("same lab path should match across hosts")
+func TestLabOIDCIssuersMatchRequiresExactHost(t *testing.T) {
+	con := "https://ci.northbeam.dev/_lab/oidc-lab"
+	if !LabOIDCIssuersMatch(con, con) {
+		t.Fatal("same issuer must match")
 	}
-	if !LabOIDCIssuersMatch(loop+"/", pub) {
-		t.Fatal("trailing slash should still be the lab path")
+	if !LabOIDCIssuersMatch(con, con+"/") {
+		t.Fatal("trailing slash on the same lab issuer should normalize")
 	}
-	product := "http://127.0.0.1:4599/_noctaxris-az/oidc-lab"
-	if LabOIDCIssuersMatch(loop, product) {
+	if !LabOIDCIssuersMatch("https://CI.NORTHBEAM.DEV:443/_lab/oidc-lab", con) {
+		t.Fatal("host case and default port should normalize")
+	}
+	for _, spoof := range []string{
+		"http://127.0.0.1:4599/_lab/oidc-lab",
+		"https://127.0.0.1:4599/_lab/oidc-lab",
+		"https://localhost:4599/_lab/oidc-lab",
+		"https://ci.northbeam.dev:4599/_lab/oidc-lab",
+		"https://evil.invalid/_lab/oidc-lab",
+		"http://ci.northbeam.dev/_lab/oidc-lab",
+	} {
+		if LabOIDCIssuersMatch(con, spoof) || LabOIDCIssuersMatch(spoof, con) {
+			t.Fatalf("spoofed issuer %q matched %q", spoof, con)
+		}
+	}
+	product := "https://ci.northbeam.dev/_noctaxris-az/oidc-lab"
+	if LabOIDCIssuersMatch(con, product) {
 		t.Fatal("different lab paths must not match")
 	}
-	if LabOIDCIssuersMatch(loop, "http://203.0.113.10:59991/_lab/oidc-lab/extra") {
+	if LabOIDCIssuersMatch(con, "https://ci.northbeam.dev/_lab/oidc-lab/extra") {
 		t.Fatal("longer path must not match")
 	}
-	if LabOIDCIssuersMatch(loop, "http://203.0.113.10:59991/_lab/oidc-laboratory") {
+	if LabOIDCIssuersMatch(con, "https://ci.northbeam.dev/_lab/oidc-laboratory") {
 		t.Fatal("prefix lookalike must not match")
 	}
 	gh := "https://token.actions.githubusercontent.com"
-	if LabOIDCIssuersMatch(loop, gh) || LabOIDCIssuersMatch(gh, pub) {
+	if LabOIDCIssuersMatch(con, gh) || LabOIDCIssuersMatch(gh, con) {
 		t.Fatal("unrelated issuer must not match a lab path")
 	}
 	if !LabOIDCIssuersMatch(gh, gh) {
 		t.Fatal("equal unrelated issuers should match")
+	}
+	if LabOIDCIssuersMatch(gh, gh+"/") {
+		t.Fatal("other issuers stay exact strings")
+	}
+}
+
+func TestNormalizeLabOIDCIssuer(t *testing.T) {
+	got, ok := NormalizeLabOIDCIssuer(" https://CI.NORTHBEAM.DEV:443/_lab/oidc-lab/ ")
+	if !ok || got != "https://ci.northbeam.dev/_lab/oidc-lab" {
+		t.Fatalf("normalized=%q ok=%v", got, ok)
+	}
+	for _, bad := range []string{
+		"",
+		"ftp://ci.northbeam.dev/_lab/oidc-lab",
+		"https://ci.northbeam.dev/other",
+		"https://ci.northbeam.dev/_lab/oidc-lab?x=1",
+		"https://user@ci.northbeam.dev/_lab/oidc-lab",
+	} {
+		if _, ok := NormalizeLabOIDCIssuer(bad); ok {
+			t.Fatalf("accepted %q", bad)
+		}
 	}
 }
 

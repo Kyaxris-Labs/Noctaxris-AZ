@@ -115,4 +115,20 @@ func TestLoadFromEnvAndTLSAMQP(t *testing.T) {
 	if err != nil || !cfg.LabForensics || !cfg.ActivityInject || !cfg.LogsInject || !cfg.DefenderInject || !cfg.StripProduct {
 		t.Fatalf("forensics/strip flags on: %+v %v", cfg, err)
 	}
+	if cfg.DisableDefaultUsers || cfg.LabOIDCIssuer != "" {
+		t.Fatalf("default users/issuer should default on/empty: %+v", cfg)
+	}
+	t.Setenv(EnvDisableDefaultUsers, "1")
+	t.Setenv(EnvLabOIDCIssuer, "https://ci.northbeam.dev/_lab/oidc-lab/")
+	cfg, err = LoadFromEnv()
+	if err != nil || !cfg.DisableDefaultUsers || cfg.LabOIDCIssuer != "https://ci.northbeam.dev/_lab/oidc-lab" {
+		t.Fatalf("disable users/issuer: %+v %v", cfg, err)
+	}
+	if !DefaultUsersDisabled() {
+		t.Fatal("DefaultUsersDisabled should read env")
+	}
+	t.Setenv(EnvLabOIDCIssuer, "https://ci.northbeam.dev/not-lab")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected invalid lab issuer error")
+	}
 }

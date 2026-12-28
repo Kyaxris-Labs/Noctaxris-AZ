@@ -28,7 +28,15 @@ func TestQueueSASPermissionsPerOperation(t *testing.T) {
 		} else {
 			u += "?"
 		}
-		u += "sp=" + sp + "&se=2026-06-02T00:00:00Z"
+		u += "sp=" + sp + "&se=2026-06-02T00:00:00Z&sv=2022-11-02"
+		if strings.HasPrefix(pathQuery, "/blob/") {
+			pathPart := strings.Split(pathQuery, "?")[0]
+			if len(strings.Split(pathPart, "/")) >= 5 {
+				u += "&sr=b"
+			} else {
+				u += "&sr=c"
+			}
+		}
 		req := httptest.NewRequest(method, u, nil)
 		q := req.URL.Query()
 		mac := hmac.New(sha256.New, raw)

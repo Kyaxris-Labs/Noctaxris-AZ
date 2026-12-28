@@ -90,7 +90,10 @@ func IsPublicPath(path string) bool {
 // IsRegistryDataPath reports Registry V2 and ACR oauth2 token routes that issue
 // their own 401 WWW-Authenticate challenge instead of the ARM envelope.
 func IsRegistryDataPath(path string) bool {
-	if path == "/oauth2/token" {
+	if path == "/oauth2/token" || path == "/oauth2/exchange" {
+		return true
+	}
+	if path == "/acr/v1" || strings.HasPrefix(path, "/acr/v1/") {
 		return true
 	}
 	return path == "/v2" || strings.HasPrefix(path, "/v2/")

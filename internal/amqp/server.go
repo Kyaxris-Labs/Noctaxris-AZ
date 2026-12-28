@@ -1,15 +1,14 @@
-// Package amqp implements AMQP 1.0 LITE for Service Bus lab queues.
-//
-// Full Azure azservicebus SDK interop is best-effort lite: this server speaks
-// enough Open/Begin/Attach/Transfer/Flow/Disposition framing for simple custom
-// clients and store-backed send/receive. Auth is signed SharedAccessSignature
-// theatre (HMAC over sr/se), not bare SharedAccessKey equality. Full CBS put-token
-// management links, sessions, and full link settlement semantics are not guaranteed.
+// Package amqp implements an AMQP 1.0 wire core (frames, types, performatives,
+// links and settlement) plus a Service Bus compatible backend hosted by the
+// emulator. The protocol core is independent of Service Bus: a follow-up
+// service (for example Event Hubs) implements the Backend interface and reuses
+// the codec, message, SASL/CBS and session/link machinery in this package.
 package amqp
 
 import (
 	"context"
-	"encoding/binary"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,27 +16,251 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authn"
-	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/store"
+	"github.com/google/uuid"
 )
 
 var protocolHeader = []byte{'A', 'M', 'Q', 'P', 0, 1, 0, 0}
+var saslHeader = []byte{'A', 'M', 'Q', 'P', 3, 1, 0, 0}
 
+// AMQP performative descriptors.
 const (
-	perfOpen        = 0x10
-	perfBegin       = 0x11
-	perfAttach      = 0x12
-	perfFlow        = 0x13
-	perfTransfer    = 0x14
-	perfDisposition = 0x15
-	perfDetach      = 0x16
-	perfEnd         = 0x17
-	perfClose       = 0x18
-	perfError       = 0x1d
+	perfOpen        uint32 = 0x10
+	perfBegin       uint32 = 0x11
+	perfAttach      uint32 = 0x12
+	perfFlow        uint32 = 0x13
+	perfTransfer    uint32 = 0x14
+	perfDisposition uint32 = 0x15
+	perfDetach      uint32 = 0x16
+	perfEnd         uint32 = 0x17
+	perfClose       uint32 = 0x18
+	perfError       uint32 = 0x1d
+	saslMechanisms  uint32 = 0x40
+	saslInit        uint32 = 0x41
+	saslChallenge   uint32 = 0x42
+	saslResponse    uint32 = 0x43
+	saslOutcome     uint32 = 0x44
+	terminusSource  uint32 = 0x28
+	terminusTarget  uint32 = 0x29
 )
 
-// Start listens for AMQP 1.0 lite connections until ctx is cancelled.
-func Start(ctx context.Context, addr string, st *store.Store) error {
+// AMQPError is a protocol error carried in Detach/Close frames.
+type AMQPError struct {
+	Condition   string
+	Description string
+}
+
+func (e *AMQPError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Condition + ": " + e.Description
+}
+
+// Terminus is the parsed source or target of an Attach performative.
+type Terminus struct {
+	Address string
+	Filters Map
+	Dynamic bool
+}
+
+// AttachRequest is passed to Backend.Attach for every link attach.
+type AttachRequest struct {
+	Name           string
+	Handle         uint32
+	PeerRole       bool // false = peer sender, true = peer receiver
+	SendSettleMode byte
+	RcvSettleMode  byte
+	Source         Terminus
+	Target         Terminus
+	Properties     Map
+	// Address is the node address the link wants to use: target for a peer
+	// sender, source for a peer receiver.
+	Address string
+}
+
+// LinkBinding is the backend's decision for an attached link.
+type LinkBinding struct {
+	Kind      string // "entity", "management", "cbs"
+	Namespace string
+	Entity    string // queue/topic/subscription path (without subqueue suffix)
+	SubQueue  string // "", "deadletter", ...
+	Address   string // normalized endpoint address used to pair request/response links
+	Route     string // optional service route when a multiplexed backend is used
+	Meta      any    // backend-private
+}
+
+// ContainerIDSelector lets a backend choose the AMQP Open container id for a
+// connection (for example a multiplexed listener answering Service Bus or
+// Event Hubs clients). Returning "" keeps Config.ContainerID.
+type ContainerIDSelector interface {
+	ContainerID(conn *Conn) string
+}
+
+// PushBackend marks a backend whose receiver links should be polled while
+// credit is available so newly stored messages can be pushed without waiting
+// for a new Flow frame.
+type PushBackend interface {
+	PushEnabled() bool
+}
+
+// Link is an attached AMQP link known to the core and backend.
+type Link struct {
+	Name           string
+	Handle         uint32
+	PeerRole       bool // false = peer sender, true = peer receiver
+	ServerRole     bool // true = server receiver, false = server sender
+	SendSettleMode byte
+	RcvSettleMode  byte
+	Source         Terminus
+	Target         Terminus
+	Binding        *LinkBinding
+
+	// Credit state for server-sent deliveries (client receiver links).
+	clientDeliveryCount uint32
+	clientCredit        int64
+	serverDeliveryCount uint32
+
+	detached bool
+	pending  []pendingOutbound
+}
+
+// TokenRequest is a CBS put-token request.
+type TokenRequest struct {
+	Audience    string
+	TokenType   string
+	Operation   string
+	Token       string
+	Expiration  any
+	MessageRaw  []byte
+	Properties  Map
+	Application Map
+}
+
+// TokenResult is the CBS put-token response.
+type TokenResult struct {
+	StatusCode     int
+	Description    string
+	ErrorCondition string
+}
+
+// Transfer is a complete incoming message transfer.
+type Transfer struct {
+	DeliveryID    uint32
+	DeliveryTag   []byte
+	MessageFormat uint32
+	Settled       bool
+	Raw           []byte
+	Message       *MessageView
+}
+
+// Outcome values are defined in message.go. Backends can build common ones
+// with AcceptedOutcome, RejectedOutcome, ModifiedOutcome and ReleasedOutcome.
+
+// Outbound is a message the backend wants delivered to a receiver link.
+type Outbound struct {
+	Payload     []byte
+	Settled     bool // true = receive-and-delete / pre-settled delivery
+	LockToken   string
+	MessageID   int64
+	Meta        any
+	DeliveryTag []byte
+}
+
+// DeliveryDisposition is a client settlement of a server-delivered message.
+type DeliveryDisposition struct {
+	DeliveryID  uint32
+	DeliveryTag []byte
+	LockToken   string
+	MessageID   int64
+	Meta        any
+	Outcome     Outcome
+	Settled     bool
+}
+
+// ManagementRequest is an entity management AMQP message.
+type ManagementRequest struct {
+	Operation     string
+	Type          string
+	CorrelationID any
+	ReplyTo       string
+	Raw           []byte
+	Message       *MessageView
+	Application   Map
+}
+
+// ManagementResult is the response to an entity management request.
+type ManagementResult struct {
+	StatusCode     int
+	Description    string
+	ErrorCondition string
+	Value          any
+}
+
+// Backend is the service-specific implementation hosted by the AMQP core.
+// Event Hubs can implement this interface to reuse framing, SASL/CBS, sessions,
+// links, flow/credit, settlement and transient transfer assembly.
+type Backend interface {
+	// Open is called after the AMQP Open performative is received. Legacy lab
+	// clients may carry SAS tokens or connection strings in properties.
+	Open(conn *Conn, props Map)
+	// PutToken validates a CBS put-token request and records authorization on
+	// the connection.
+	PutToken(conn *Conn, req TokenRequest) TokenResult
+	// Attach authorizes a link and resolves its target node.
+	Attach(conn *Conn, req AttachRequest) (*LinkBinding, *AMQPError)
+	// Transfer receives a complete message on a server-receiver link.
+	Transfer(conn *Conn, link *Link, t Transfer) (Outcome, *AMQPError)
+	// Pull is called when a server-sender link has credit; max is the number
+	// of messages the client can currently accept.
+	Pull(conn *Conn, link *Link, max int) ([]Outbound, *AMQPError)
+	// Disposition handles a client settlement of a server-delivered message.
+	Disposition(conn *Conn, link *Link, d DeliveryDisposition) *AMQPError
+	// Management handles an entity management request.
+	Management(conn *Conn, link *Link, req ManagementRequest) ManagementResult
+	// Detach is called when a link is detached.
+	Detach(conn *Conn, link *Link)
+	// Close is called when the connection closes.
+	Close(conn *Conn)
+}
+
+// Config configures an AMQP server.
+type Config struct {
+	Backend      Backend
+	ContainerID  string
+	MaxFrameSize uint32
+}
+
+// Server is the AMQP 1.0 connection server.
+type Server struct {
+	backend      Backend
+	containerID  string
+	maxFrameSize uint32
+}
+
+// NewServer builds an AMQP server for a backend.
+func NewServer(cfg Config) *Server {
+	containerID := strings.TrimSpace(cfg.ContainerID)
+	if containerID == "" {
+		containerID = "servicebus"
+	}
+	maxFrame := cfg.MaxFrameSize
+	if maxFrame < 512 {
+		maxFrame = 1024 * 1024
+	}
+	return &Server{backend: cfg.Backend, containerID: containerID, maxFrameSize: maxFrame}
+}
+
+// Start is the legacy convenience entry point hosting a Service Bus backend on
+// a plaintext AMQP listener.
+func Start(ctx context.Context, addr string, st SBStore) error {
+	if addr == "" {
+		addr = "127.0.0.1:5672"
+	}
+	return StartWithConfig(ctx, addr, Config{Backend: NewServiceBusBackend(st)})
+}
+
+// StartWithConfig listens on addr and serves AMQP until ctx is cancelled.
+func StartWithConfig(ctx context.Context, addr string, cfg Config) error {
 	if addr == "" {
 		addr = "127.0.0.1:5672"
 	}
@@ -45,7 +268,26 @@ func Start(ctx context.Context, addr string, st *store.Store) error {
 	if err != nil {
 		return fmt.Errorf("amqp listen %s: %w", addr, err)
 	}
+	return NewServer(cfg).Serve(ctx, ln)
+}
 
+// StartTLS listens with TLS using the supplied tls.Config.
+func StartTLS(ctx context.Context, addr string, tlsConfig *tls.Config, cfg Config) error {
+	if addr == "" {
+		addr = "127.0.0.1:5671"
+	}
+	if tlsConfig == nil {
+		return errors.New("amqp tls config is required")
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("amqps listen %s: %w", addr, err)
+	}
+	return NewServer(cfg).Serve(ctx, tls.NewListener(ln, tlsConfig))
+}
+
+// Serve accepts connections from ln until ctx is cancelled.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	var (
 		mu    sync.Mutex
 		conns = map[net.Conn]struct{}{}
@@ -59,29 +301,29 @@ func Start(ctx context.Context, addr string, st *store.Store) error {
 		}
 		mu.Unlock()
 	}
-
+	done := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		closeAll()
+		select {
+		case <-ctx.Done():
+			closeAll()
+		case <-done:
+		}
 	}()
-
-	defer func() {
-		closeAll()
-		wg.Wait()
-	}()
+	defer close(done)
 
 	for {
-		conn, err := ln.Accept()
+		nc, err := ln.Accept()
 		if err != nil {
 			select {
 			case <-ctx.Done():
+				wg.Wait()
 				return nil
 			default:
 				return fmt.Errorf("amqp accept: %w", err)
 			}
 		}
 		mu.Lock()
-		conns[conn] = struct{}{}
+		conns[nc] = struct{}{}
 		mu.Unlock()
 		wg.Add(1)
 		go func(c net.Conn) {
@@ -92,843 +334,1005 @@ func Start(ctx context.Context, addr string, st *store.Store) error {
 				delete(conns, c)
 				mu.Unlock()
 			}()
-			_ = handleConn(ctx, c, st)
-		}(conn)
+			conn := &Conn{c: c, srv: s}
+			_ = conn.serve(ctx)
+		}(nc)
 	}
 }
 
-func handleConn(ctx context.Context, c net.Conn, st *store.Store) error {
-	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+// Conn is one AMQP connection. Backends may store per-connection state in Auth.
+type Conn struct {
+	srv *Server
+	c   net.Conn
+
+	writeMu sync.Mutex
+
+	RemoteAddr  string
+	ContainerID string
+	Hostname    string
+	Properties  Map
+	Auth        any
+
+	legacy   bool // non-standard Open property slot used by legacy lab clients
+	sessions map[uint16]*sessionState
+}
+
+// WriteFrame writes an AMQP frame (type 0) or SASL frame (type 1) on the connection.
+func (c *Conn) WriteFrame(channel uint16, ftype byte, body []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return WriteFrame(c.c, channel, ftype, body)
+}
+
+func (c *Conn) writeRaw(raw []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_, err := c.c.Write(raw)
+	return err
+}
+
+func (c *Conn) close() error { return c.c.Close() }
+
+func (c *Conn) serve(ctx context.Context) error {
+	defer func() {
+		if c.srv != nil && c.srv.backend != nil {
+			for _, sess := range c.sessions {
+				for _, l := range sess.links {
+					c.srv.backend.Detach(c, l)
+				}
+			}
+			c.srv.backend.Close(c)
+		}
+	}()
+	c.sessions = map[uint16]*sessionState{}
+	c.RemoteAddr = c.c.RemoteAddr().String()
+
+	_ = c.c.SetDeadline(time.Now().Add(30 * time.Second))
 	hdr := make([]byte, 8)
-	if _, err := io.ReadFull(c, hdr); err != nil {
+	if _, err := io.ReadFull(c.c, hdr); err != nil {
 		return err
 	}
 	if string(hdr[:4]) != "AMQP" {
-		return fmt.Errorf("bad protocol header")
+		return fmt.Errorf("amqp: bad protocol header")
 	}
-	if _, err := c.Write(protocolHeader); err != nil {
-		return err
+	switch hdr[4] {
+	case 3: // SASL
+		if err := c.serveSASL(); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(c.c, hdr); err != nil {
+			return err
+		}
+		if string(hdr[:4]) != "AMQP" || hdr[4] != 0 {
+			return fmt.Errorf("amqp: expected AMQP 1.0 header after SASL")
+		}
+		if err := c.writeRaw(protocolHeader); err != nil {
+			return err
+		}
+	case 0:
+		if err := c.writeRaw(protocolHeader); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("amqp: unsupported protocol id %d", hdr[4])
 	}
+	_ = c.c.SetDeadline(time.Time{})
 
-	sess := &session{
-		store:     st,
-		namespace: "",
-		links:     map[uint32]*link{},
-	}
+	frameCh := make(chan frame, 16)
+	readErrCh := make(chan error, 1)
+	go func() {
+		for {
+			f, err := ReadFrame(c.c)
+			if err != nil {
+				select {
+				case readErrCh <- err:
+				default:
+				}
+				return
+			}
+			select {
+			case frameCh <- f:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 
+	var tickCh <-chan time.Time
+	if pb, ok := c.srv.backend.(PushBackend); ok && pb.PushEnabled() {
+		ticker := time.NewTicker(150 * time.Millisecond)
+		defer ticker.Stop()
+		tickCh = ticker.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		default:
-		}
-		_ = c.SetDeadline(time.Now().Add(60 * time.Second))
-		frame, err := readFrame(c)
-		if err != nil {
+		case err := <-readErrCh:
 			return err
-		}
-		if err := sess.onFrame(c, frame); err != nil {
-			return err
+		case f := <-frameCh:
+			if f.ftype != frameTypeAMQP {
+				continue
+			}
+			if len(f.body) == 0 {
+				continue // empty heartbeat frame
+			}
+			if err := c.handleFrame(f); err != nil {
+				var protoErr *AMQPError
+				if errors.As(err, &protoErr) {
+					_ = c.sendCloseError(protoErr)
+				}
+				return err
+			}
+		case <-tickCh:
+			c.pollDeliver()
 		}
 	}
 }
 
-type frame struct {
-	channel uint16
-	body    []byte
-	payload []byte
-}
-
-type link struct {
-	name      string
-	handle    uint32
-	role      bool // true = receiver (server receives = client sends)
-	queue     string
-	namespace string
-	credit    uint32
-}
-
-type session struct {
-	store        *store.Store
-	namespace    string
-	sasToken     string
-	sasKeyName   string
-	links        map[uint32]*link
-	nextDelivery uint32
-}
-
-func (s *session) onFrame(c net.Conn, f frame) error {
-	if len(f.body) == 0 {
-		return nil
+// pollDeliver pushes newly stored messages to receiver links that still have
+// credit. New events enqueued on other connections become visible within one
+// poll interval without requiring a fresh Flow frame.
+func (c *Conn) pollDeliver() {
+	for _, sess := range c.sessions {
+		for _, link := range sess.links {
+			if link.detached || link.ServerRole || link.Binding == nil || link.Binding.Kind != "entity" || link.clientCredit <= 0 {
+				continue
+			}
+			_ = c.pullAndDeliver(sess, link)
+		}
 	}
-	code, fields, rest, err := parseDescribedList(f.body)
+}
+
+func (c *Conn) serveSASL() error {
+	if err := c.writeRaw(saslHeader); err != nil {
+		return err
+	}
+	mechs := ExportedArray([]any{Symbol("ANONYMOUS"), Symbol("PLAIN")})
+	body := EncodeDescribedList(saslMechanisms, []any{mechs})
+	if err := c.WriteFrame(0, frameTypeSASL, body); err != nil {
+		return err
+	}
+	f, err := ReadFrame(c.c)
 	if err != nil {
 		return err
 	}
-	f.payload = rest
-	switch code {
-	case perfOpen:
-		hostname := fieldString(fields, 1)
-		s.namespace = trimSBHost(hostname)
-		props := fieldMap(fields, 4)
-		if cs, ok := props["connection-string"]; ok {
-			s.applyConnectionString(cs)
-		}
-		if tok, ok := props["SharedAccessSignature"]; ok {
-			s.sasToken = tok
-		}
-		if tok, ok := props["sas-token"]; ok && s.sasToken == "" {
-			s.sasToken = tok
-		}
-		if name, ok := props["SharedAccessKeyName"]; ok {
-			s.sasKeyName = name
-		}
-		// Bare SharedAccessKey equality is rejected; clients must send a signed SAS token.
-		return writePerformative(c, f.channel, perfOpen, []any{
-			"noctaxris-az", // container-id
-			nil,            // hostname
-			uint32(65536),  // max-frame-size
-			uint16(1),      // channel-max
-		})
-	case perfBegin:
-		return writePerformative(c, f.channel, perfBegin, []any{
-			uint16(0),    // remote-channel
-			uint32(0),    // next-outgoing-id
-			uint32(2048), // incoming-window
-			uint32(2048), // outgoing-window
-		})
-	case perfAttach:
-		name := fieldString(fields, 0)
-		handle := fieldUint32(fields, 1)
-		role := fieldBool(fields, 2) // false=sender, true=receiver (AMQP roles from peer perspective)
-		// Peer role false = peer is sender = we receive transfers into store.
-		queue := ""
-		if tgt := fieldString(fields, 5); tgt != "" {
-			queue = tgt
-		}
-		if src := fieldString(fields, 4); queue == "" && src != "" {
-			queue = src
-		}
-		if queue == "" {
-			queue = name
-		}
-		queue = strings.TrimPrefix(queue, "/")
-		ns := s.namespace
-		if i := strings.IndexByte(queue, '/'); i > 0 {
-			ns = queue[:i]
-			queue = queue[i+1:]
-		}
-		if ns == "" {
-			return fmt.Errorf("namespace required for attach")
-		}
-		want, ok, err := s.store.GetSBNamespaceKey(ns)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("unknown namespace")
-		}
-		if strings.TrimSpace(s.sasToken) == "" {
-			return fmt.Errorf("SharedAccessSignature required")
-		}
-		// Signature + expiry only; sr may be namespace- or entity-scoped.
-		if !authn.VerifyServiceBusSAS(want, s.sasToken, "", time.Now().UTC()) {
-			return fmt.Errorf("sas token invalid")
-		}
-		exists, err := s.store.ServiceBusQueueExists(ns, queue)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			delete(s.links, handle)
-			return writeDetachError(c, f.channel, handle, "amqp:not-found",
-				"MessagingEntityNotFound: queue '"+queue+"' does not exist in namespace '"+ns+"'.")
-		}
-		s.links[handle] = &link{
-			name:      name,
-			handle:    handle,
-			role:      !role, // our complementary role
-			queue:     queue,
-			namespace: ns,
-		}
-		// Echo attach with flipped role.
-		return writePerformative(c, f.channel, perfAttach, []any{
-			name,
-			handle,
-			!role,
-			nil, // snd-settle-mode
-			nil, // rcv-settle-mode
-			queue,
-			queue,
-		})
-	case perfFlow:
-		handle := fieldUint32(fields, 0)
-		credit := fieldUint32(fields, 5)
-		lnk := s.links[handle]
-		if lnk == nil {
-			return nil
-		}
-		lnk.credit = credit
-		// If peer is receiver (we are sender), deliver queued messages.
-		if !lnk.role && credit > 0 {
-			return s.deliver(c, f.channel, lnk)
-		}
-		return nil
-	case perfTransfer:
-		handle := fieldUint32(fields, 0)
-		lnk := s.links[handle]
-		if lnk == nil {
-			return nil
-		}
-		body := extractDataSection(f.payload)
-		if len(body) == 0 {
-			body = f.payload
-		}
-		ns := lnk.namespace
-		if ns == "" {
-			ns = s.namespace
-		}
-		if err := s.store.EnqueueSB(ns, lnk.queue, body); err != nil {
-			return err
-		}
-		deliveryID := fieldUint32(fields, 1)
-		return writePerformative(c, f.channel, perfDisposition, []any{
-			true, // role=receiver
-			deliveryID,
-			deliveryID,
-			true, // settled
-		})
-	case perfDisposition:
-		return nil
-	case perfDetach:
-		handle := fieldUint32(fields, 0)
-		delete(s.links, handle)
-		return writePerformative(c, f.channel, perfDetach, []any{handle, true})
-	case perfEnd:
-		return writePerformative(c, f.channel, perfEnd, nil)
-	case perfClose:
-		return writePerformative(c, f.channel, perfClose, nil)
-	default:
-		return nil
+	if f.ftype != frameTypeSASL {
+		return fmt.Errorf("amqp: expected SASL frame")
 	}
+	code, fields, _, err := parsePerformative(f.body)
+	if err != nil || code != saslInit {
+		return fmt.Errorf("amqp: expected SASL init")
+	}
+	mech := strings.ToUpper(asString(fieldAt(fields, 0)))
+	if mech != "ANONYMOUS" && mech != "PLAIN" && mech != "EXTERNAL" {
+		out := EncodeDescribedList(saslOutcome, []any{uint32(1), []byte("unsupported mechanism")})
+		_ = c.WriteFrame(0, frameTypeSASL, out)
+		return fmt.Errorf("amqp: unsupported SASL mechanism %q", mech)
+	}
+	if h := asString(fieldAt(fields, 2)); h != "" {
+		c.Hostname = h
+	}
+	out := EncodeDescribedList(saslOutcome, []any{uint32(0), nil})
+	return c.WriteFrame(0, frameTypeSASL, out)
 }
 
-func (s *session) deliver(c net.Conn, channel uint16, lnk *link) error {
-	ns := lnk.namespace
-	if ns == "" {
-		ns = s.namespace
+// ExportedArray is a small helper for backends building AMQP arrays.
+func ExportedArray(values []any) Array { return Array(values) }
+
+func fieldAt(fields []any, i int) any {
+	if i < 0 || i >= len(fields) {
+		return nil
 	}
-	for lnk.credit > 0 {
-		body, ok, err := s.store.DequeueSB(ns, lnk.queue)
-		if err != nil {
-			return err
+	return fields[i]
+}
+
+func (c *Conn) sendCloseError(e *AMQPError) error {
+	body := EncodeDescribedList(perfClose, []any{amqpError(e.Condition, e.Description)})
+	return c.WriteFrame(0, frameTypeAMQP, body)
+}
+
+type sessionState struct {
+	conn           *Conn
+	channel        uint16
+	nextOutgoingID uint32
+	links          map[uint32]*Link
+	linkByName     map[string]*Link
+	outgoing       map[uint32]*outgoingDelivery
+	assemblies     map[uint32]*incomingAssembly
+}
+
+type outgoingDelivery struct {
+	link       *Link
+	deliveryID uint32
+	tag        []byte
+	lockToken  string
+	messageID  int64
+	meta       any
+}
+
+type incomingAssembly struct {
+	deliveryID  uint32
+	deliveryTag []byte
+	settled     bool
+	aborted     bool
+	payload     []byte
+}
+
+type pendingOutbound struct {
+	payload []byte
+	settled bool
+	lock    string
+	msgID   int64
+	meta    any
+	tag     []byte
+	corrID  any
+}
+
+func (c *Conn) handleFrame(f frame) error {
+	code, fields, payload, err := parsePerformative(f.body)
+	if err != nil {
+		return err
+	}
+	switch code {
+	case perfOpen:
+		return c.handleOpen(f.channel, fields)
+	case perfBegin:
+		return c.handleBegin(f.channel, fields)
+	case perfClose:
+		body := EncodeDescribedList(perfClose, nil)
+		_ = c.WriteFrame(0, frameTypeAMQP, body)
+		return io.EOF
+	case perfEnd:
+		if sess := c.sessions[f.channel]; sess != nil {
+			c.closeSession(sess)
+			delete(c.sessions, f.channel)
 		}
-		if !ok {
-			return nil
-		}
-		s.nextDelivery++
-		deliveryID := s.nextDelivery
-		payload := encodeDataSection(body)
-		if err := writeTransfer(c, channel, lnk.handle, deliveryID, payload); err != nil {
-			return err
-		}
-		lnk.credit--
+		body := EncodeDescribedList(perfEnd, nil)
+		return c.WriteFrame(f.channel, frameTypeAMQP, body)
+	}
+	sess := c.sessions[f.channel]
+	if sess == nil {
+		return nil // frames on unknown channels are ignored until begin
+	}
+	switch code {
+	case perfAttach:
+		return c.handleAttach(sess, fields)
+	case perfFlow:
+		return c.handleFlow(sess, fields)
+	case perfTransfer:
+		return c.handleTransfer(sess, fields, payload)
+	case perfDisposition:
+		return c.handleDisposition(sess, fields)
+	case perfDetach:
+		return c.handleDetach(sess, fields)
 	}
 	return nil
 }
 
-func (s *session) applyConnectionString(cs string) {
-	parts := strings.Split(cs, ";")
-	var key, keyName, entity string
-	for _, p := range parts {
-		kv := strings.SplitN(p, "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		k := strings.TrimSpace(kv[0])
-		v := strings.TrimSpace(kv[1])
-		switch strings.ToLower(k) {
-		case "endpoint":
-			v = strings.TrimPrefix(v, "sb://")
-			v = strings.TrimPrefix(v, "amqp://")
-			v = strings.TrimPrefix(v, "amqps://")
-			v = strings.TrimSuffix(v, "/")
-			if i := strings.IndexByte(v, '.'); i > 0 {
-				s.namespace = v[:i]
-			} else if i := strings.IndexByte(v, ':'); i > 0 {
-				s.namespace = v[:i]
-			} else {
-				s.namespace = v
-			}
-		case "sharedaccesskey":
-			key = v
-		case "sharedaccesskeyname":
-			keyName = v
-			s.sasKeyName = v
-		case "sharedaccesssignature":
-			s.sasToken = v
-		case "entitypath":
-			entity = v
+func (c *Conn) handleOpen(channel uint16, fields []any) error {
+	c.ContainerID = asString(fieldAt(fields, 0))
+	c.Hostname = asString(fieldAt(fields, 1))
+	props, _ := asMap(fieldAt(fields, 9))
+	if len(props) == 0 {
+		// Legacy lab clients placed connection properties at Open field index 4.
+		if legacy, ok := asMap(fieldAt(fields, 4)); ok && len(legacy) > 0 {
+			props = legacy
+			c.legacy = true
 		}
 	}
-	// Connection strings that only carry the key mint a short-lived signed SAS for attach.
-	if s.sasToken == "" && key != "" && s.namespace != "" {
-		uri := "sb://" + s.namespace + ".servicebus.windows.net/"
-		if entity != "" {
-			uri += strings.TrimPrefix(entity, "/")
+	c.Properties = props
+	if c.srv.backend != nil {
+		c.srv.backend.Open(c, props)
+	}
+	containerID := c.srv.containerID
+	if sel, ok := c.srv.backend.(ContainerIDSelector); ok {
+		if id := strings.TrimSpace(sel.ContainerID(c)); id != "" {
+			containerID = id
 		}
-		s.sasToken = authn.SignServiceBusSAS(key, keyName, uri, time.Now().UTC().Add(time.Hour))
 	}
-}
-
-func trimSBHost(host string) string {
-	host = strings.TrimSpace(host)
-	host = strings.TrimPrefix(host, "sb://")
-	host = strings.TrimSuffix(host, "/")
-	if i := strings.IndexByte(host, '.'); i > 0 {
-		return host[:i]
-	}
-	if i := strings.IndexByte(host, ':'); i > 0 {
-		return host[:i]
-	}
-	return host
-}
-
-func readFrame(r io.Reader) (frame, error) {
-	hdr := make([]byte, 8)
-	if _, err := io.ReadFull(r, hdr); err != nil {
-		return frame{}, err
-	}
-	size := binary.BigEndian.Uint32(hdr[0:4])
-	if size < 8 {
-		return frame{}, fmt.Errorf("frame too small: %d", size)
-	}
-	doff := int(hdr[4]) * 4
-	if doff < 8 || uint32(doff) > size {
-		return frame{}, fmt.Errorf("bad doff")
-	}
-	channel := binary.BigEndian.Uint16(hdr[6:8])
-	rest := make([]byte, size-8)
-	if _, err := io.ReadFull(r, rest); err != nil {
-		return frame{}, err
-	}
-	ext := doff - 8
-	body := rest[ext:]
-	return frame{channel: channel, body: body}, nil
-}
-
-func writeFrame(w io.Writer, channel uint16, body []byte) error {
-	doff := 2
-	size := 8 + len(body)
-	buf := make([]byte, size)
-	binary.BigEndian.PutUint32(buf[0:4], uint32(size))
-	buf[4] = byte(doff)
-	buf[5] = 0 // AMQP frame
-	binary.BigEndian.PutUint16(buf[6:8], channel)
-	copy(buf[8:], body)
-	_, err := w.Write(buf)
-	return err
-}
-
-func writePerformative(w io.Writer, channel uint16, code byte, fields []any) error {
-	body := encodeDescribedList(code, fields)
-	return writeFrame(w, channel, body)
-}
-
-// symbol is an AMQP symbol encoded with the symbol constructor.
-type symbol string
-
-// describedValue is a nested described composite such as the AMQP error type.
-type describedValue struct {
-	code   byte
-	fields []any
-}
-
-func amqpError(condition symbol, description string) describedValue {
-	return describedValue{
-		code:   perfError,
-		fields: []any{condition, description, nil},
-	}
-}
-
-func writeDetachError(w io.Writer, channel uint16, handle uint32, condition symbol, description string) error {
-	return writePerformative(w, channel, perfDetach, []any{
-		handle,
-		true, // closed
-		amqpError(condition, description),
+	reply := EncodeDescribedList(perfOpen, []any{
+		containerID,
+		nil,
+		c.srv.maxFrameSize,
+		uint16(65535),
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
 	})
+	return c.WriteFrame(channel, frameTypeAMQP, reply)
 }
 
-func writeTransfer(w io.Writer, channel uint16, handle, deliveryID uint32, payload []byte) error {
-	body := encodeDescribedList(perfTransfer, []any{
-		handle,
-		deliveryID,
-		[]byte{1}, // delivery-tag
-		nil,       // message-format
-		true,      // settled
-		false,     // more
+func (c *Conn) handleBegin(channel uint16, fields []any) error {
+	sess := &sessionState{
+		conn:       c,
+		channel:    channel,
+		links:      map[uint32]*Link{},
+		linkByName: map[string]*Link{},
+		outgoing:   map[uint32]*outgoingDelivery{},
+		assemblies: map[uint32]*incomingAssembly{},
+	}
+	c.sessions[channel] = sess
+	reply := EncodeDescribedList(perfBegin, []any{
+		uint16(channel),
+		uint32(0),
+		uint32(65536),
+		uint32(65536),
+		uint32(4294967295),
+		nil,
+		nil,
+		nil,
 	})
-	body = append(body, payload...)
-	return writeFrame(w, channel, body)
+	return c.WriteFrame(channel, frameTypeAMQP, reply)
 }
 
-func encodeDescribedList(code byte, fields []any) []byte {
-	list := encodeList(fields)
-	out := []byte{0x00, 0x53, code}
-	return append(out, list...)
-}
-
-func encodeList(fields []any) []byte {
-	if len(fields) == 0 {
-		return []byte{0x45} // empty list
-	}
-	var inner []byte
-	for _, f := range fields {
-		inner = append(inner, encodeValue(f)...)
-	}
-	if len(inner)+1 < 256 && len(fields) < 256 {
-		out := make([]byte, 0, 3+len(inner))
-		out = append(out, 0xc0, byte(len(inner)+1), byte(len(fields)))
-		out = append(out, inner...)
-		return out
-	}
-	out := make([]byte, 0, 9+len(inner))
-	out = append(out, 0xd0)
-	tmp := make([]byte, 4)
-	binary.BigEndian.PutUint32(tmp, uint32(len(inner)+4))
-	out = append(out, tmp...)
-	binary.BigEndian.PutUint32(tmp, uint32(len(fields)))
-	out = append(out, tmp...)
-	out = append(out, inner...)
-	return out
-}
-
-func encodeValue(v any) []byte {
-	if v == nil {
-		return []byte{0x40}
-	}
-	switch t := v.(type) {
-	case bool:
-		if t {
-			return []byte{0x41}
-		}
-		return []byte{0x42}
-	case uint16:
-		return []byte{0x60, byte(t >> 8), byte(t)}
-	case uint32:
-		b := []byte{0x70, 0, 0, 0, 0}
-		binary.BigEndian.PutUint32(b[1:], t)
-		return b
-	case string:
-		sb := []byte(t)
-		if len(sb) < 256 {
-			out := make([]byte, 0, 2+len(sb))
-			out = append(out, 0xa1, byte(len(sb)))
-			out = append(out, sb...)
-			return out
-		}
-		out := make([]byte, 0, 5+len(sb))
-		out = append(out, 0xb1)
-		tmp := make([]byte, 4)
-		binary.BigEndian.PutUint32(tmp, uint32(len(sb)))
-		out = append(out, tmp...)
-		out = append(out, sb...)
-		return out
-	case symbol:
-		sb := []byte(t)
-		if len(sb) < 256 {
-			out := make([]byte, 0, 2+len(sb))
-			out = append(out, 0xa3, byte(len(sb)))
-			out = append(out, sb...)
-			return out
-		}
-		out := make([]byte, 0, 5+len(sb))
-		out = append(out, 0xb3)
-		tmp := make([]byte, 4)
-		binary.BigEndian.PutUint32(tmp, uint32(len(sb)))
-		out = append(out, tmp...)
-		out = append(out, sb...)
-		return out
-	case describedValue:
-		return encodeDescribedList(t.code, t.fields)
-	case []byte:
-		if len(t) < 256 {
-			out := make([]byte, 0, 2+len(t))
-			out = append(out, 0xa0, byte(len(t)))
-			out = append(out, t...)
-			return out
-		}
-		out := make([]byte, 0, 5+len(t))
-		out = append(out, 0xb0)
-		tmp := make([]byte, 4)
-		binary.BigEndian.PutUint32(tmp, uint32(len(t)))
-		out = append(out, tmp...)
-		out = append(out, t...)
-		return out
-	case map[string]string:
-		var items []byte
-		for k, val := range t {
-			items = append(items, encodeValue(k)...)
-			items = append(items, encodeValue(val)...)
-		}
-		count := len(t) * 2
-		if len(items)+1 < 256 {
-			out := make([]byte, 0, 3+len(items))
-			out = append(out, 0xc1, byte(len(items)+1), byte(count))
-			out = append(out, items...)
-			return out
-		}
-		out := make([]byte, 0, 9+len(items))
-		out = append(out, 0xd1)
-		tmp := make([]byte, 4)
-		binary.BigEndian.PutUint32(tmp, uint32(len(items)+4))
-		out = append(out, tmp...)
-		binary.BigEndian.PutUint32(tmp, uint32(count))
-		out = append(out, tmp...)
-		out = append(out, items...)
-		return out
-	default:
-		return []byte{0x40}
-	}
-}
-
-func encodeDataSection(data []byte) []byte {
-	// described type: descriptor 0x75 (data) + binary
-	out := []byte{0x00, 0x53, 0x75}
-	out = append(out, encodeValue(data)...)
-	return out
-}
-
-func extractDataSection(payload []byte) []byte {
-	if len(payload) == 0 {
-		return nil
-	}
-	// described data: 0x00 0x53 0x75 <binary>
-	if len(payload) >= 3 && payload[0] == 0x00 && payload[1] == 0x53 && payload[2] == 0x75 {
-		v, _, _, err := parseValue(payload[3:])
-		if err == nil {
-			if b, ok := v.([]byte); ok {
-				return b
-			}
-			if s, ok := v.(string); ok {
-				return []byte(s)
-			}
-		}
-	}
-	// bare binary
-	v, _, _, err := parseValue(payload)
-	if err == nil {
-		if b, ok := v.([]byte); ok {
-			return b
-		}
-		if s, ok := v.(string); ok {
-			return []byte(s)
-		}
-	}
-	return payload
-}
-
-func parseDescribedList(b []byte) (code byte, fields []any, rest []byte, err error) {
-	if len(b) < 3 || b[0] != 0x00 {
-		return 0, nil, nil, fmt.Errorf("not described")
-	}
-	i := 1
-	switch b[i] {
-	case 0x53:
-		if len(b) < 3 {
-			return 0, nil, nil, fmt.Errorf("short descriptor")
-		}
-		code = b[i+1]
-		i += 2
-	case 0x80:
-		if len(b) < 10 {
-			return 0, nil, nil, fmt.Errorf("short ulong descriptor")
-		}
-		code = b[i+8] // low byte of ulong
-		i += 9
-	default:
-		return 0, nil, nil, fmt.Errorf("unsupported descriptor constructor %x", b[i])
-	}
-	fields, n, err := parseList(b[i:])
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	return code, fields, b[i+n:], nil
-}
-
-func parseList(b []byte) ([]any, int, error) {
-	if len(b) == 0 {
-		return nil, 0, fmt.Errorf("empty list")
-	}
-	switch b[0] {
-	case 0x45:
-		return nil, 1, nil
-	case 0xc0:
-		if len(b) < 3 {
-			return nil, 0, fmt.Errorf("short list8")
-		}
-		size := int(b[1])
-		count := int(b[2])
-		if len(b) < 2+size {
-			return nil, 0, fmt.Errorf("truncated list8")
-		}
-		items, _, err := parseListItems(b[3:2+size], count)
-		return items, 2 + size, err
-	case 0xd0:
-		if len(b) < 9 {
-			return nil, 0, fmt.Errorf("short list32")
-		}
-		size := int(binary.BigEndian.Uint32(b[1:5]))
-		count := int(binary.BigEndian.Uint32(b[5:9]))
-		if len(b) < 5+size {
-			return nil, 0, fmt.Errorf("truncated list32")
-		}
-		items, _, err := parseListItems(b[9:5+size], count)
-		return items, 5 + size, err
-	default:
-		// single value treated as one-field list
-		v, n, _, err := parseValue(b)
-		if err != nil {
-			return nil, 0, err
-		}
-		return []any{v}, n, nil
-	}
-}
-
-func parseListItems(b []byte, count int) ([]any, int, error) {
-	fields := make([]any, 0, count)
-	off := 0
-	for i := 0; i < count; i++ {
-		if off >= len(b) {
-			fields = append(fields, nil)
-			continue
-		}
-		v, n, _, err := parseValue(b[off:])
-		if err != nil {
-			return nil, 0, err
-		}
-		fields = append(fields, v)
-		off += n
-	}
-	return fields, off, nil
-}
-
-func parseValue(b []byte) (any, int, []byte, error) {
-	if len(b) == 0 {
-		return nil, 0, nil, fmt.Errorf("empty value")
-	}
-	switch b[0] {
-	case 0x40:
-		return nil, 1, b[1:], nil
-	case 0x41:
-		return true, 1, b[1:], nil
-	case 0x42:
-		return false, 1, b[1:], nil
-	case 0x43:
-		return uint32(0), 1, b[1:], nil
-	case 0x44:
-		return uint64(0), 1, b[1:], nil
-	case 0x50:
-		if len(b) < 2 {
-			return nil, 0, nil, fmt.Errorf("short ubyte")
-		}
-		return uint32(b[1]), 2, b[2:], nil
-	case 0x52:
-		if len(b) < 2 {
-			return nil, 0, nil, fmt.Errorf("short uint0")
-		}
-		return uint32(b[1]), 2, b[2:], nil
-	case 0x60:
-		if len(b) < 3 {
-			return nil, 0, nil, fmt.Errorf("short ushort")
-		}
-		return uint32(binary.BigEndian.Uint16(b[1:3])), 3, b[3:], nil
-	case 0x70:
-		if len(b) < 5 {
-			return nil, 0, nil, fmt.Errorf("short uint")
-		}
-		return binary.BigEndian.Uint32(b[1:5]), 5, b[5:], nil
-	case 0xa0:
-		if len(b) < 2 {
-			return nil, 0, nil, fmt.Errorf("short bin8")
-		}
-		n := int(b[1])
-		if len(b) < 2+n {
-			return nil, 0, nil, fmt.Errorf("trunc bin8")
-		}
-		out := make([]byte, n)
-		copy(out, b[2:2+n])
-		return out, 2 + n, b[2+n:], nil
-	case 0xa1:
-		if len(b) < 2 {
-			return nil, 0, nil, fmt.Errorf("short str8")
-		}
-		n := int(b[1])
-		if len(b) < 2+n {
-			return nil, 0, nil, fmt.Errorf("trunc str8")
-		}
-		return string(b[2 : 2+n]), 2 + n, b[2+n:], nil
-	case 0xb0:
-		if len(b) < 5 {
-			return nil, 0, nil, fmt.Errorf("short bin32")
-		}
-		n := int(binary.BigEndian.Uint32(b[1:5]))
-		if len(b) < 5+n {
-			return nil, 0, nil, fmt.Errorf("trunc bin32")
-		}
-		out := make([]byte, n)
-		copy(out, b[5:5+n])
-		return out, 5 + n, b[5+n:], nil
-	case 0xb1:
-		if len(b) < 5 {
-			return nil, 0, nil, fmt.Errorf("short str32")
-		}
-		n := int(binary.BigEndian.Uint32(b[1:5]))
-		if len(b) < 5+n {
-			return nil, 0, nil, fmt.Errorf("trunc str32")
-		}
-		return string(b[5 : 5+n]), 5 + n, b[5+n:], nil
-	case 0xa3:
-		if len(b) < 2 {
-			return nil, 0, nil, fmt.Errorf("short sym8")
-		}
-		n := int(b[1])
-		if len(b) < 2+n {
-			return nil, 0, nil, fmt.Errorf("trunc sym8")
-		}
-		return string(b[2 : 2+n]), 2 + n, b[2+n:], nil
-	case 0xb3:
-		if len(b) < 5 {
-			return nil, 0, nil, fmt.Errorf("short sym32")
-		}
-		n := int(binary.BigEndian.Uint32(b[1:5]))
-		if len(b) < 5+n {
-			return nil, 0, nil, fmt.Errorf("trunc sym32")
-		}
-		return string(b[5 : 5+n]), 5 + n, b[5+n:], nil
-	case 0xc1, 0xd1: // map
-		m, n, err := parseMap(b)
-		if err != nil {
-			return nil, 0, nil, err
-		}
-		return m, n, b[n:], nil
-	case 0x00: // nested described — skip as opaque string of target/source
-		code, fields, rest, err := parseDescribedList(b)
-		if err != nil {
-			return nil, 0, nil, err
-		}
-		_ = code
-		// Source/Target often have address at fields[0]
-		if len(fields) > 0 {
-			if s, ok := fields[0].(string); ok {
-				return s, len(b) - len(rest), rest, nil
-			}
-		}
-		return nil, len(b) - len(rest), rest, nil
-	default:
-		// skip unknown single-byte constructor by treating remaining as opaque
-		return nil, 1, b[1:], nil
-	}
-}
-
-func parseMap(b []byte) (map[string]string, int, error) {
-	if len(b) == 0 {
-		return nil, 0, fmt.Errorf("empty map")
-	}
-	var size, count, hdr int
-	switch b[0] {
-	case 0xc1:
-		if len(b) < 3 {
-			return nil, 0, fmt.Errorf("short map8")
-		}
-		size = int(b[1])
-		count = int(b[2])
-		hdr = 3
-	case 0xd1:
-		if len(b) < 9 {
-			return nil, 0, fmt.Errorf("short map32")
-		}
-		size = int(binary.BigEndian.Uint32(b[1:5]))
-		count = int(binary.BigEndian.Uint32(b[5:9]))
-		hdr = 9
-	default:
-		return nil, 0, fmt.Errorf("not a map")
-	}
-	end := hdr - 1 + size
-	if b[0] == 0xc1 {
-		end = 2 + size
-	} else {
-		end = 5 + size
-	}
-	if end > len(b) {
-		return nil, 0, fmt.Errorf("trunc map")
-	}
-	m := map[string]string{}
-	off := hdr
-	for i := 0; i+1 < count; i += 2 {
-		k, n, _, err := parseValue(b[off:end])
-		if err != nil {
-			break
-		}
-		off += n
-		v, n2, _, err := parseValue(b[off:end])
-		if err != nil {
-			break
-		}
-		off += n2
-		ks, _ := k.(string)
-		switch t := v.(type) {
-		case string:
-			m[ks] = t
-		case []byte:
-			m[ks] = string(t)
-		}
-	}
-	return m, end, nil
-}
-
-func fieldString(fields []any, i int) string {
-	if i >= len(fields) || fields[i] == nil {
-		return ""
-	}
-	switch t := fields[i].(type) {
-	case string:
+func parseTerminus(v any) Terminus {
+	var t Terminus
+	if s, ok := asStringOK(v); ok {
+		// Legacy lab clients supplied the address as a bare string field.
+		t.Address = s
 		return t
-	case []byte:
-		return string(t)
-	default:
-		return ""
 	}
-}
-
-func fieldUint32(fields []any, i int) uint32 {
-	if i >= len(fields) || fields[i] == nil {
-		return 0
-	}
-	switch t := fields[i].(type) {
-	case uint32:
+	d, ok := v.(Described)
+	if !ok {
 		return t
-	case uint64:
-		return uint32(t)
-	case int:
-		return uint32(t)
-	default:
-		return 0
 	}
-}
-
-func fieldBool(fields []any, i int) bool {
-	if i >= len(fields) || fields[i] == nil {
-		return false
+	fields, _ := asList(d.Value)
+	if len(fields) > 0 {
+		t.Address = asString(fields[0])
 	}
-	t, _ := fields[i].(bool)
+	if len(fields) > 7 {
+		if m, ok := asMap(fields[7]); ok {
+			t.Filters = m
+		}
+	}
+	if len(fields) > 4 {
+		t.Dynamic = asBool(fields[4])
+	}
 	return t
 }
 
-func fieldMap(fields []any, i int) map[string]string {
-	if i >= len(fields) || fields[i] == nil {
+func encodeTerminus(t Terminus, source bool) any {
+	code := terminusTarget
+	if source {
+		code = terminusSource
+	}
+	if source && len(t.Filters) > 0 {
+		fields := []any{t.Address, nil, nil, nil, t.Dynamic, nil, nil, t.Filters}
+		return Described{Descriptor: uint32(code), Value: fields}
+	}
+	return Described{Descriptor: uint32(code), Value: []any{t.Address}}
+}
+
+func (c *Conn) handleAttach(sess *sessionState, fields []any) error {
+	name := asString(fieldAt(fields, 0))
+	handle, _ := asUint32(fieldAt(fields, 1))
+	peerRole := asBool(fieldAt(fields, 2))
+	sendMode, _ := asUint32(fieldAt(fields, 3))
+	rcvMode, _ := asUint32(fieldAt(fields, 4))
+	source := parseTerminus(fieldAt(fields, 5))
+	target := parseTerminus(fieldAt(fields, 6))
+	props, _ := asMap(fieldAt(fields, 13))
+	req := AttachRequest{
+		Name:           name,
+		Handle:         handle,
+		PeerRole:       peerRole,
+		SendSettleMode: byte(sendMode),
+		RcvSettleMode:  byte(rcvMode),
+		Source:         source,
+		Target:         target,
+		Properties:     props,
+	}
+	if peerRole { // peer is receiver: link source names the node
+		req.Address = source.Address
+		if req.Address == "" {
+			req.Address = target.Address
+		}
+	} else {
+		req.Address = target.Address
+		if req.Address == "" {
+			req.Address = source.Address
+		}
+	}
+	binding, aerr := c.srv.backend.Attach(c, req)
+	if aerr != nil {
+		if !c.legacy {
+			// Reject the link with an Attach carrying null source/target (the
+			// SDK marks the link detached and registers the input handle), then
+			// a closing Detach carrying the AMQP error condition.
+			reply := EncodeDescribedList(perfAttach, []any{
+				name,
+				handle,
+				!peerRole,
+				sendMode,
+				rcvMode,
+				nil,
+				nil,
+				nil,
+				false,
+				nil,
+				uint64(1048576),
+				nil,
+				nil,
+				nil,
+			})
+			if err := c.WriteFrame(sess.channel, frameTypeAMQP, reply); err != nil {
+				return err
+			}
+		}
+		detach := EncodeDescribedList(perfDetach, []any{
+			handle,
+			true,
+			amqpError(aerr.Condition, aerr.Description),
+		})
+		return c.WriteFrame(sess.channel, frameTypeAMQP, detach)
+	}
+	link := &Link{
+		Name:           name,
+		Handle:         handle,
+		PeerRole:       peerRole,
+		ServerRole:     !peerRole,
+		SendSettleMode: byte(sendMode),
+		RcvSettleMode:  byte(rcvMode),
+		Source:         source,
+		Target:         target,
+		Binding:        binding,
+	}
+	sess.links[handle] = link
+	sess.linkByName[name] = link
+
+	srcAddr := source.Address
+	if srcAddr == "" {
+		srcAddr = name
+	}
+	tgtAddr := target.Address
+	if tgtAddr == "" {
+		tgtAddr = name
+	}
+	var initialDeliveryCount any
+	if !link.ServerRole { // server is sender, client receiver requires field 9
+		initialDeliveryCount = uint32(0)
+	}
+	reply := EncodeDescribedList(perfAttach, []any{
+		name,
+		handle,
+		!peerRole,
+		sendMode,
+		rcvMode,
+		encodeTerminus(Terminus{Address: srcAddr, Filters: source.Filters, Dynamic: source.Dynamic}, true),
+		encodeTerminus(Terminus{Address: tgtAddr}, false),
+		nil,
+		false,
+		initialDeliveryCount,
+		uint32(1048576),
+		nil,
+		nil,
+		nil,
+	})
+	return c.WriteFrame(sess.channel, frameTypeAMQP, reply)
+}
+
+func (c *Conn) handleDetach(sess *sessionState, fields []any) error {
+	handle, _ := asUint32(fieldAt(fields, 0))
+	closed := asBool(fieldAt(fields, 1))
+	link := sess.links[handle]
+	if link == nil {
 		return nil
 	}
-	m, _ := fields[i].(map[string]string)
-	return m
+	if c.srv.backend != nil {
+		c.srv.backend.Detach(c, link)
+	}
+	delete(sess.links, handle)
+	delete(sess.linkByName, link.Name)
+	reply := EncodeDescribedList(perfDetach, []any{handle, closed, nil})
+	return c.WriteFrame(sess.channel, frameTypeAMQP, reply)
+}
+
+func (c *Conn) closeSession(sess *sessionState) {
+	for _, l := range sess.links {
+		if c.srv.backend != nil {
+			c.srv.backend.Detach(c, l)
+		}
+	}
+	sess.links = map[uint32]*Link{}
+	sess.outgoing = map[uint32]*outgoingDelivery{}
+}
+
+func (c *Conn) handleFlow(sess *sessionState, fields []any) error {
+	handleVal := fieldAt(fields, 4)
+	legacyFlow := false
+	if handleVal == nil {
+		// Legacy lite clients sent [handle, ... , credit] with no session fields.
+		if h, ok := asUint32(fieldAt(fields, 0)); ok {
+			handleVal = h
+			legacyFlow = true
+		} else {
+			return nil
+		}
+	}
+	handle, ok := asUint32(handleVal)
+	if !ok {
+		return nil
+	}
+	link := sess.links[handle]
+	if link == nil {
+		return nil
+	}
+	var avail int64
+	if legacyFlow {
+		credit, _ := asUint32(fieldAt(fields, 5))
+		avail = int64(credit)
+	} else {
+		if dc, ok := asUint32(fieldAt(fields, 5)); ok {
+			link.clientDeliveryCount = dc
+		}
+		var credit uint32
+		if lc, ok := asUint32(fieldAt(fields, 6)); ok {
+			credit = lc
+		}
+		avail = int64(link.clientDeliveryCount) + int64(credit) - int64(link.serverDeliveryCount)
+		if avail < 0 {
+			avail = 0
+		}
+	}
+	link.clientCredit = avail
+	if !link.ServerRole {
+		// Server is sender for this link.
+		if err := c.flushPending(sess, link); err != nil {
+			return err
+		}
+		return c.pullAndDeliver(sess, link)
+	}
+	return nil
+}
+
+func (c *Conn) pullAndDeliver(sess *sessionState, link *Link) error {
+	if link.Binding == nil || link.Binding.Kind != "entity" {
+		return nil
+	}
+	for link.clientCredit > 0 {
+		max := int(link.clientCredit)
+		if max > 256 {
+			max = 256
+		}
+		out, aerr := c.srv.backend.Pull(c, link, max)
+		if aerr != nil {
+			return c.detachWithError(sess, link, aerr)
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		for _, item := range out {
+			if link.clientCredit <= 0 {
+				// Should not happen: backend honored max.
+				return nil
+			}
+			if err := c.sendOutbound(sess, link, item); err != nil {
+				return err
+			}
+			link.clientCredit--
+		}
+	}
+	return nil
+}
+
+func (c *Conn) flushPending(sess *sessionState, link *Link) error {
+	for len(link.pending) > 0 && link.clientCredit > 0 {
+		item := link.pending[0]
+		link.pending = link.pending[1:]
+		if err := c.sendOutbound(sess, link, Outbound{
+			Payload:     item.payload,
+			Settled:     item.settled,
+			LockToken:   item.lock,
+			MessageID:   item.msgID,
+			Meta:        item.meta,
+			DeliveryTag: item.tag,
+		}); err != nil {
+			return err
+		}
+		link.clientCredit--
+	}
+	return nil
+}
+
+func lockTokenTag(lockToken string, fallback []byte) []byte {
+	if lockToken == "" {
+		if len(fallback) == 16 {
+			return fallback
+		}
+		u := uuid.New()
+		return u[:]
+	}
+	u, err := uuid.Parse(lockToken)
+	if err != nil {
+		return fallback
+	}
+	// Python uuid.UUID(bytes_le=...) expects little-endian first three fields.
+	tag := make([]byte, 16)
+	tag[0], tag[1], tag[2], tag[3] = u[3], u[2], u[1], u[0]
+	tag[4], tag[5] = u[5], u[4]
+	tag[6], tag[7] = u[7], u[6]
+	copy(tag[8:], u[8:])
+	return tag
+}
+
+func (c *Conn) sendOutbound(sess *sessionState, link *Link, item Outbound) error {
+	deliveryID := sess.nextOutgoingID
+	sess.nextOutgoingID++
+	link.serverDeliveryCount++
+	tag := item.DeliveryTag
+	if len(tag) == 0 {
+		tag = lockTokenTag(item.LockToken, nil)
+	}
+	body := EncodeDescribedList(perfTransfer, []any{
+		link.Handle,
+		deliveryID,
+		tag,
+		uint32(0),
+		item.Settled,
+		false,
+		nil, // rcv-settle-mode
+		nil, // state
+		nil, // resume
+		nil, // aborted
+		nil, // batchable
+	})
+	body = append(body, item.Payload...)
+	if err := c.WriteFrame(sess.channel, frameTypeAMQP, body); err != nil {
+		return err
+	}
+	if !item.Settled {
+		sess.outgoing[deliveryID] = &outgoingDelivery{
+			link:       link,
+			deliveryID: deliveryID,
+			tag:        tag,
+			lockToken:  item.LockToken,
+			messageID:  item.MessageID,
+			meta:       item.Meta,
+		}
+	}
+	return nil
+}
+
+func (c *Conn) detachWithError(sess *sessionState, link *Link, aerr *AMQPError) error {
+	body := EncodeDescribedList(perfDetach, []any{
+		link.Handle,
+		true,
+		amqpError(aerr.Condition, aerr.Description),
+	})
+	link.detached = true
+	return c.WriteFrame(sess.channel, frameTypeAMQP, body)
+}
+
+func (c *Conn) handleTransfer(sess *sessionState, fields []any, payload []byte) error {
+	handle, _ := asUint32(fieldAt(fields, 0))
+	link := sess.links[handle]
+	if link == nil {
+		return nil
+	}
+	deliveryID, hasID := asUint32(fieldAt(fields, 1))
+	tag := asBytes(fieldAt(fields, 2))
+	messageFormat, _ := asUint32(fieldAt(fields, 3))
+	settled := asBool(fieldAt(fields, 4))
+	more := asBool(fieldAt(fields, 5))
+	aborted := asBool(fieldAt(fields, 9))
+	asm := sess.assemblies[handle]
+	if asm == nil {
+		asm = &incomingAssembly{deliveryID: deliveryID, deliveryTag: tag, settled: settled}
+		sess.assemblies[handle] = asm
+	}
+	if hasID {
+		asm.deliveryID = deliveryID
+	}
+	if len(tag) > 0 {
+		asm.deliveryTag = tag
+	}
+	if aborted {
+		delete(sess.assemblies, handle)
+		return nil
+	}
+	asm.payload = append(asm.payload, payload...)
+	if more {
+		return nil
+	}
+	delete(sess.assemblies, handle)
+	raw := asm.payload
+	var aerr *AMQPError
+	var outcome Outcome
+	switch {
+	case link.Binding != nil && link.Binding.Kind == "cbs":
+		outcome = c.handleCBSRequest(sess, link, asm, raw)
+	case link.Binding != nil && link.Binding.Kind == "management":
+		outcome = c.handleManagementRequest(sess, link, asm, raw)
+	default:
+		mv, err := ParseMessage(raw)
+		if err != nil {
+			outcome = Outcome{Kind: "rejected", Condition: "amqp:decode-error", Description: "invalid AMQP message"}
+			break
+		}
+		outcome, aerr = c.srv.backend.Transfer(c, link, Transfer{
+			DeliveryID:    asm.deliveryID,
+			DeliveryTag:   asm.deliveryTag,
+			MessageFormat: messageFormat,
+			Settled:       asm.settled,
+			Raw:           raw,
+			Message:       mv,
+		})
+		if aerr != nil {
+			outcome = Outcome{Kind: "rejected", Condition: aerr.Condition, Description: aerr.Description}
+			aerr = nil
+		}
+	}
+	if aerr != nil {
+		return c.detachWithError(sess, link, aerr)
+	}
+	// Send the settlement disposition even for pre-settled transfers; a few
+	// lab clients use settled transfers while waiting for the acknowledgement,
+	// and standard clients ignore the extra disposition.
+	return c.sendDisposition(sess, true, asm.deliveryID, outcome, true)
+}
+
+func (c *Conn) sendDisposition(sess *sessionState, role bool, deliveryID uint32, o Outcome, settled bool) error {
+	body := EncodeDescribedList(perfDisposition, []any{
+		role,
+		deliveryID,
+		deliveryID,
+		settled,
+		o.encoded(),
+		nil,
+	})
+	return c.WriteFrame(sess.channel, frameTypeAMQP, body)
+}
+
+func (c *Conn) handleCBSRequest(sess *sessionState, link *Link, asm *incomingAssembly, raw []byte) Outcome {
+	mv, err := ParseMessage(raw)
+	if err != nil {
+		c.sendMgmtResult(sess, link, nil, 400, "invalid CBS message", "", nil, true)
+		return Outcome{Kind: "accepted"}
+	}
+	app := mv.ApplicationProperties()
+	req := TokenRequest{
+		Operation:   mapString(app, "operation"),
+		TokenType:   mapString(app, "type"),
+		Audience:    mapString(app, "name"),
+		Expiration:  mapValue(app, "expiration"),
+		MessageRaw:  raw,
+		Properties:  mv.PropertiesMap(),
+		Application: app,
+	}
+	switch v := mv.ValueBody().(type) {
+	case string:
+		req.Token = v
+	case Symbol:
+		req.Token = string(v)
+	case []byte:
+		req.Token = string(v)
+	}
+	corr := mv.CorrelationID()
+	if corr == nil {
+		corr = mv.MessageID()
+	}
+	res := c.srv.backend.PutToken(c, req)
+	c.sendMgmtResult(sess, link, corr, res.StatusCode, res.Description, res.ErrorCondition, nil, true)
+	return acceptedOutcome()
+}
+
+func (c *Conn) handleManagementRequest(sess *sessionState, link *Link, asm *incomingAssembly, raw []byte) Outcome {
+	mv, err := ParseMessage(raw)
+	if err != nil {
+		c.sendMgmtResult(sess, link, nil, 400, "invalid management message", "amqp:decode-error", nil, false)
+		return Outcome{Kind: "accepted"}
+	}
+	app := mv.ApplicationProperties()
+	req := ManagementRequest{
+		Operation:     mapString(app, "operation"),
+		Type:          mapString(app, "type"),
+		CorrelationID: mv.CorrelationID(),
+		ReplyTo:       mv.ReplyTo(),
+		Raw:           raw,
+		Message:       mv,
+		Application:   app,
+	}
+	if req.CorrelationID == nil {
+		req.CorrelationID = mv.MessageID()
+	}
+	res := c.srv.backend.Management(c, link, req)
+	c.sendMgmtResult(sess, link, req.CorrelationID, res.StatusCode, res.Description, res.ErrorCondition, res.Value, false)
+	return acceptedOutcome()
+}
+
+func mapString(m Map, key string) string {
+	v, ok := m.Get(key)
+	if !ok {
+		return ""
+	}
+	return asString(v)
+}
+
+func mapValue(m Map, key string) any {
+	v, _ := m.Get(key)
+	return v
+}
+
+func (c *Conn) sendMgmtResult(sess *sessionState, reqLink *Link, corrID any, status int, desc, errCond string, value any, cbs bool) {
+	if corrID == nil {
+		corrID = uuid.New().String()
+	}
+	if status == 0 {
+		status = 200
+	}
+	payload := buildMgmtMessage(corrID, int32(status), desc, value, errCond)
+	var resp *Link
+	for _, l := range sess.links {
+		if l.ServerRole || l.Binding == nil || l.detached {
+			continue
+		}
+		if l.AddressMatches(reqLink) {
+			resp = l
+			break
+		}
+	}
+	if resp == nil {
+		return
+	}
+	if resp.clientCredit > 0 {
+		_ = c.sendOutbound(sess, resp, Outbound{Payload: payload, Settled: true})
+		resp.clientCredit--
+		return
+	}
+	resp.pending = append(resp.pending, pendingOutbound{payload: payload, settled: true})
+}
+
+// AddressMatches pairs a response link with its request link by the endpoint
+// address both were attached with.
+func (l *Link) AddressMatches(req *Link) bool {
+	if l == req || l.Binding == nil || req.Binding == nil {
+		return false
+	}
+	return l.Binding.Address != "" && l.Binding.Address == req.Binding.Address
+}
+
+func (c *Conn) handleDisposition(sess *sessionState, fields []any) error {
+	role := asBool(fieldAt(fields, 0))
+	first, ok := asUint32(fieldAt(fields, 1))
+	if !ok {
+		return nil
+	}
+	last := first
+	if v, ok := asUint32(fieldAt(fields, 2)); ok && v >= first {
+		last = v
+	}
+	settled := asBool(fieldAt(fields, 3))
+	outcome := outcomeFromValue(fieldAt(fields, 4))
+	if role == false {
+		// Dispositions sent by a peer about deliveries it sent; we do not
+		// track those as outgoing deliveries.
+		return nil
+	}
+	var handled []uint32
+	for id, d := range sess.outgoing {
+		if id < first || id > last {
+			continue
+		}
+		if c.srv.backend != nil && d.link != nil {
+			disp := DeliveryDisposition{
+				DeliveryID:  id,
+				DeliveryTag: d.tag,
+				LockToken:   d.lockToken,
+				MessageID:   d.messageID,
+				Meta:        d.meta,
+				Outcome:     outcome,
+				Settled:     settled,
+			}
+			_ = c.srv.backend.Disposition(c, d.link, disp)
+		}
+		handled = append(handled, id)
+		delete(sess.outgoing, id)
+	}
+	if !settled && len(handled) > 0 {
+		// Echo the applied outcome for receivers using settlement mode second.
+		// A rejected settlement confirmation carries no error: the SDK treats a
+		// rejected confirmation with an error as a failed settlement.
+		echo := outcome
+		if echo.Kind == "rejected" {
+			echo.Condition = ""
+			echo.Description = ""
+			echo.Info = nil
+		}
+		body := EncodeDescribedList(perfDisposition, []any{
+			false,
+			first,
+			last,
+			true,
+			echo.encoded(),
+			nil,
+		})
+		return c.WriteFrame(sess.channel, frameTypeAMQP, body)
+	}
+	return nil
+}
+
+// ParseMessage parses a raw AMQP message payload into a read-only view.
+func ParseMessage(raw []byte) (*MessageView, error) {
+	pm, err := parseMessage(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &MessageView{msg: pm, raw: raw}, nil
+}
+
+// MessageView is a read-only view of one AMQP message.
+type MessageView struct {
+	msg *parsedMessage
+	raw []byte
+}
+
+// Raw returns the original encoded message payload.
+func (m *MessageView) Raw() []byte { return m.raw }
+
+// ValueBody returns the decoded value section.
+func (m *MessageView) ValueBody() any {
+	if sec := m.msg.section(secValue); sec != nil {
+		return sec.Value
+	}
+	return nil
+}
+
+// DataBody returns concatenated data sections.
+func (m *MessageView) DataBody() []byte { return m.msg.dataBody() }
+
+// ApplicationProperties returns the application-properties map.
+func (m *MessageView) ApplicationProperties() Map { return m.msg.appProperties() }
+
+// PropertiesMap returns message properties (empty when the section is absent).
+func (m *MessageView) PropertiesMap() Map { return Map{} }
+
+// CorrelationID returns the correlation-id property.
+func (m *MessageView) CorrelationID() any { return m.msg.correlationID() }
+
+// MessageID returns the message-id property.
+func (m *MessageView) MessageID() any { return m.msg.messageID() }
+
+// ReplyTo returns the reply-to property.
+func (m *MessageView) ReplyTo() string { return m.msg.replyTo() }
+
+// SessionID returns the session (group-id) property.
+func (m *MessageView) SessionID() string { return m.msg.sessionID() }
+
+// MessageAnnotations returns the message-annotations map.
+func (m *MessageView) MessageAnnotations() Map { return m.msg.annotations() }
+
+// PartitionKey returns the x-opt-partition-key annotation as text.
+func (m *MessageView) PartitionKey() string { return m.msg.partitionKey() }
+
+// ContentType returns the properties content-type field.
+func (m *MessageView) ContentType() string { return m.msg.contentType() }
+
+// BatchEntries returns the encoded child messages of an SDK batch message
+// (message-format 0x80013700). Each data section carries one complete encoded
+// AMQP message payload.
+func (m *MessageView) BatchEntries() [][]byte {
+	var out [][]byte
+	for _, sec := range m.msg.Sections {
+		if sec.Code != secData {
+			continue
+		}
+		if b, ok := sec.Value.([]byte); ok && len(b) > 0 {
+			cp := make([]byte, len(b))
+			copy(cp, b)
+			out = append(out, cp)
+		}
+	}
+	return out
+}
+
+// DataBodyAndSession exposes raw body helpers for backends.
+func (m *MessageView) Sections() []amqpSection { return m.msg.Sections }
+
+// buildDeliveryFromStored constructs a wire payload for a stored message.
+func buildDeliveryFromStored(raw []byte, meta deliveryMeta) ([]byte, error) {
+	return buildDeliveryPayload(raw, meta)
 }

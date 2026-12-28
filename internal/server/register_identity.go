@@ -14,6 +14,7 @@ func (s *Server) registerIdentity() {
 		PublicBase:        s.cfg.IssuerBase(),
 		FollowRequestHost: !s.cfg.PinPublicOrigin(),
 		StripProduct:      s.cfg.StripProduct,
+		LabOIDCIssuer:     s.cfg.LabOIDCIssuer,
 		AuditNow:          s.effectiveNow,
 	}
 	s.entra = es

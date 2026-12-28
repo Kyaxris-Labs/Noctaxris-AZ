@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -214,5 +215,152 @@ func TestCustomRoleDefinitionsCRUDAndAssignmentEvaluation(t *testing.T) {
 	// Assignments whose custom role was deleted are deny-by-default again.
 	if ok, err := ev.Evaluate("sp-custom", false, "Microsoft.DocumentDB/databaseAccounts/read", scope); err != nil || ok {
 		t.Fatalf("deleted custom role must deny: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestRoleDefinitionsAtResourceGroupAndResourceScopes(t *testing.T) {
+	st := openStore(t)
+	sub := config.DefaultSubscriptionID
+	svc := &authorization.Service{
+		Store:          st,
+		Authz:          &authz.Evaluator{Assignments: st},
+		PrincipalFrom:  authn.PrincipalFromContext,
+		SubscriptionID: sub,
+	}
+	mux := http.NewServeMux()
+	svc.Mount(mux)
+	h := withAuth(st, mux)
+
+	doGet := func(path, bearer string) (int, map[string]any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var body map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		return rec.Code, body
+	}
+
+	rgScope := "/subscriptions/" + sub + "/resourceGroups/rg-role-defs"
+	filter := "?api-version=2022-04-01&$filter=" + url.QueryEscape("roleName eq 'Key Vault Secrets User'")
+	code, body := doGet(rgScope+"/providers/Microsoft.Authorization/roleDefinitions"+filter, rootToken)
+	if code != http.StatusOK {
+		t.Fatalf("rg roleDefinitions list status=%d body=%#v", code, body)
+	}
+	vals, _ := body["value"].([]any)
+	if len(vals) != 1 {
+		t.Fatalf("rg filtered roleDefinitions want 1, got %#v", body)
+	}
+	first, _ := vals[0].(map[string]any)
+	wantID := rgScope + "/providers/Microsoft.Authorization/roleDefinitions/4633458b-17de-408a-b874-0445c86b69e6"
+	if first["id"] != wantID {
+		t.Fatalf("rg role definition id=%#v want %q", first["id"], wantID)
+	}
+	props, _ := first["properties"].(map[string]any)
+	if props["roleName"] != "Key Vault Secrets User" || props["type"] != "BuiltInRole" {
+		t.Fatalf("rg role definition props=%#v", props)
+	}
+
+	// Type filter and case-insensitive filter parsing.
+	code, body = doGet(rgScope+"/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01&$filter="+
+		url.QueryEscape("type eq 'BuiltInRole'"), rootToken)
+	if code != http.StatusOK {
+		t.Fatalf("rg type filter status=%d body=%#v", code, body)
+	}
+	if vals, _ := body["value"].([]any); len(vals) < 3 {
+		t.Fatalf("rg type filtered roles=%#v", body)
+	}
+
+	// Get by uppercase GUID at resource group scope.
+	code, body = doGet(rgScope+"/providers/Microsoft.Authorization/roleDefinitions/4633458B-17DE-408A-B874-0445C86B69E6?api-version=2022-04-01", rootToken)
+	if code != http.StatusOK {
+		t.Fatalf("rg roleDefinitions get status=%d body=%#v", code, body)
+	}
+	if body["name"] != "4633458b-17de-408a-b874-0445c86b69e6" {
+		t.Fatalf("rg roleDefinitions get body=%#v", body)
+	}
+
+	// Vault resource scope preserves request path casing and supports filtered list/get.
+	vaultScope := "/subscriptions/" + sub + "/resourceGroups/RG-Case/providers/Microsoft.KeyVault/vaults/KV-Case"
+	code, body = doGet(vaultScope+"/providers/Microsoft.Authorization/roleDefinitions"+filter, rootToken)
+	if code != http.StatusOK {
+		t.Fatalf("vault roleDefinitions list status=%d body=%#v", code, body)
+	}
+	vals, _ = body["value"].([]any)
+	if len(vals) != 1 {
+		t.Fatalf("vault filtered roleDefinitions want 1, got %#v", body)
+	}
+	first, _ = vals[0].(map[string]any)
+	wantVaultID := vaultScope + "/providers/Microsoft.Authorization/roleDefinitions/4633458b-17de-408a-b874-0445c86b69e6"
+	if first["id"] != wantVaultID {
+		t.Fatalf("vault role definition id=%#v want %q", first["id"], wantVaultID)
+	}
+	code, body = doGet(vaultScope+"/providers/Microsoft.Authorization/roleDefinitions/4633458b-17de-408a-b874-0445c86b69e6?api-version=2022-04-01", rootToken)
+	if code != http.StatusOK || body["id"] != wantVaultID {
+		t.Fatalf("vault roleDefinitions get status=%d body=%#v", code, body)
+	}
+	code, body = doGet(vaultScope+"/providers/Microsoft.Authorization/roleDefinitions/key%20vault%20secrets%20user?api-version=2022-04-01", rootToken)
+	if code != http.StatusOK || body["id"] != wantVaultID {
+		t.Fatalf("vault roleDefinitions get by display name status=%d body=%#v", code, body)
+	}
+
+	// Missing api-version remains a bad request at both new scopes.
+	for _, path := range []string{
+		rgScope + "/providers/Microsoft.Authorization/roleDefinitions",
+		vaultScope + "/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01",
+	} {
+		wantCode := http.StatusOK
+		if !strings.Contains(path, "api-version") {
+			wantCode = http.StatusBadRequest
+		}
+		code, _ = doGet(path, rootToken)
+		if code != wantCode {
+			t.Fatalf("path %s status=%d want=%d", path, code, wantCode)
+		}
+	}
+
+	// Reader granted at the resource group can read role definitions at the RG
+	// and inherited vault scope, but not in a sibling resource group.
+	if err := st.UpsertRoleAssignment(authz.Assignment{
+		ID: "ra-reader-rg", Scope: rgScope, RoleDefinitionID: authz.RoleReader, PrincipalID: "reader-user", PrincipalType: "User",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	issuer := &entra.Service{Store: st, TenantID: config.DefaultTenantID}
+	readerTok, _, err := issuer.MintAccessToken("reader-user", authn.AudienceARM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, body = doGet(rgScope+"/providers/Microsoft.Authorization/roleDefinitions"+filter, readerTok)
+	if code != http.StatusOK {
+		t.Fatalf("reader rg roleDefinitions status=%d body=%#v", code, body)
+	}
+	vaultUnderRG := "/subscriptions/" + sub + "/resourceGroups/rg-role-defs/providers/Microsoft.KeyVault/vaults/kv1"
+	code, body = doGet(vaultUnderRG+"/providers/Microsoft.Authorization/roleDefinitions"+filter, readerTok)
+	if code != http.StatusOK {
+		t.Fatalf("reader inherited vault roleDefinitions status=%d body=%#v", code, body)
+	}
+	siblingRG := "/subscriptions/" + sub + "/resourceGroups/rg-other"
+	code, _ = doGet(siblingRG+"/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01", readerTok)
+	if code != http.StatusForbidden {
+		t.Fatalf("reader sibling rg roleDefinitions status=%d want 403", code)
+	}
+
+	// Role Based Access Control Administrator can read role definitions too.
+	if err := st.UpsertRoleAssignment(authz.Assignment{
+		ID: "ra-rbac-admin", Scope: vaultUnderRG, RoleDefinitionID: authz.RoleRoleBasedAccessControlAdministrator, PrincipalID: "rbac-admin", PrincipalType: "User",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	adminTok, _, err := issuer.MintAccessToken("rbac-admin", authn.AudienceARM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, body = doGet(vaultUnderRG+"/providers/Microsoft.Authorization/roleDefinitions"+filter, adminTok)
+	if code != http.StatusOK {
+		t.Fatalf("rbac admin vault roleDefinitions status=%d body=%#v", code, body)
 	}
 }

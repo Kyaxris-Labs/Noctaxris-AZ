@@ -175,25 +175,25 @@ func TestRefreshTokenCannotSwitchAudience(t *testing.T) {
 	}
 
 	same := tokenPOST(t, mux, "/"+config.DefaultTenantID+"/oauth2/v2.0/token",
-		"grant_type=refresh_token&refresh_token="+url.QueryEscape(rt)+"&scope=https://graph.microsoft.com/.default")
+		"grant_type=refresh_token&refresh_token="+url.QueryEscape(rt)+"&client_id=refresh-client&scope=https://graph.microsoft.com/.default")
 	if same.Code != http.StatusOK {
 		t.Fatalf("same audience refresh %d %s", same.Code, same.Body.String())
 	}
 
 	switched := tokenPOST(t, mux, "/"+config.DefaultTenantID+"/oauth2/v2.0/token",
-		"grant_type=refresh_token&refresh_token="+url.QueryEscape(rt)+"&scope=https://management.azure.com/.default")
+		"grant_type=refresh_token&refresh_token="+url.QueryEscape(rt)+"&client_id=refresh-client&scope=https://management.azure.com/.default")
 	if switched.Code != http.StatusBadRequest || !strings.Contains(switched.Body.String(), "audience") {
 		t.Fatalf("audience switch must fail: %d %s", switched.Code, switched.Body.String())
 	}
 
 	viaResource := tokenPOST(t, mux, "/"+config.DefaultTenantID+"/oauth2/token",
-		"grant_type=refresh_token&refresh_token="+url.QueryEscape(rt)+"&resource=https://management.azure.com/")
+		"grant_type=refresh_token&refresh_token="+url.QueryEscape(rt)+"&client_id=refresh-client&resource=https://management.azure.com/")
 	if viaResource.Code != http.StatusBadRequest {
 		t.Fatalf("resource switch must fail: %d %s", viaResource.Code, viaResource.Body.String())
 	}
 
 	keep := tokenPOST(t, mux, "/"+config.DefaultTenantID+"/oauth2/v2.0/token",
-		"grant_type=refresh_token&refresh_token="+url.QueryEscape(rt))
+		"grant_type=refresh_token&refresh_token="+url.QueryEscape(rt)+"&client_id=refresh-client")
 	if keep.Code != http.StatusOK {
 		t.Fatalf("omitted scope should keep stored audience: %d %s", keep.Code, keep.Body.String())
 	}

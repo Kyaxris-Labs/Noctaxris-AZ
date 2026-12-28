@@ -61,7 +61,7 @@ func TestV2UnauthorizedWithoutBearer(t *testing.T) {
 		t.Fatalf("status %d", res.StatusCode)
 	}
 	wa := res.Header.Get("WWW-Authenticate")
-	if !strings.Contains(wa, "Bearer") || !strings.Contains(wa, `service="containerregistry.azure.net"`) || !strings.Contains(strings.ToLower(wa), "realm=") {
+	if !strings.Contains(wa, "Bearer") || !strings.Contains(wa, `service="127.0.0.1:`) || !strings.Contains(strings.ToLower(wa), "realm=") {
 		t.Fatalf("WWW-Authenticate %q", wa)
 	}
 	if res.Header.Get("Docker-Distribution-API-Version") != "registry/2.0" {

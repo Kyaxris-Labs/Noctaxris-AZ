@@ -192,6 +192,22 @@ func (s *Service) listRoleAssignments(w http.ResponseWriter, r *http.Request, sc
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return
 	}
+	filter := r.URL.Query().Get("$filter")
+	principalFilter := parseRoleAssignmentFilter(filter, "principalId")
+	roleFilter := parseRoleAssignmentFilter(filter, "roleDefinitionId")
+	if principalFilter != "" || roleFilter != "" {
+		filtered := make([]authz.Assignment, 0, len(list))
+		for _, a := range list {
+			if principalFilter != "" && !strings.EqualFold(a.PrincipalID, principalFilter) {
+				continue
+			}
+			if roleFilter != "" && !strings.EqualFold(authz.RoleDefinitionIDName(a.RoleDefinitionID), authz.RoleDefinitionIDName(roleFilter)) {
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+		list = filtered
+	}
 	value := make([]map[string]any, 0, len(list))
 	for _, a := range list {
 		name := a.ID
@@ -335,12 +351,34 @@ func roleAssignmentJSON(a authz.Assignment, name string) map[string]any {
 		"name": name,
 		"type": "Microsoft.Authorization/roleAssignments",
 		"properties": map[string]any{
-			"roleDefinitionId": a.RoleDefinitionID,
+			"roleDefinitionId": scopedRoleDefinitionID(a.Scope, a.RoleDefinitionID),
 			"principalId":      a.PrincipalID,
 			"principalType":    pt,
 			"scope":            a.Scope,
 		},
 	}
+}
+
+// scopedRoleDefinitionID returns the subscription-scoped role definition path
+// Azure Resource Manager uses in role assignment responses so clients such as
+// Azure CLI can match the roleDefinitions list for the same scope.
+func scopedRoleDefinitionID(scope, roleDefinitionID string) string {
+	rd := strings.TrimSpace(roleDefinitionID)
+	if rd == "" || strings.HasPrefix(rd, "/subscriptions/") {
+		return rd
+	}
+	parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(scope), "/"), "/")
+	if len(parts) < 2 || !strings.EqualFold(parts[0], "subscriptions") || strings.TrimSpace(parts[1]) == "" {
+		return rd
+	}
+	prefix := "/subscriptions/" + parts[1]
+	if strings.HasPrefix(rd, "/providers/") {
+		return prefix + rd
+	}
+	if !strings.Contains(rd, "/") {
+		return prefix + "/providers/Microsoft.Authorization/roleDefinitions/" + rd
+	}
+	return rd
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -409,6 +447,21 @@ func (s *Service) includeInheritedRoleAssignments(scope string, list []authz.Ass
 	}
 	sort.Slice(combined, func(i, j int) bool { return combined[i].ID < combined[j].ID })
 	return combined, nil
+}
+
+func parseRoleAssignmentFilter(filter, field string) string {
+	filter = strings.TrimSpace(filter)
+	if filter == "" {
+		return ""
+	}
+	needle := strings.ToLower(field) + " eq "
+	for _, part := range strings.Split(filter, " and ") {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(strings.ToLower(part), needle) {
+			return strings.Trim(strings.TrimSpace(part[len(needle):]), "'\"")
+		}
+	}
+	return ""
 }
 
 func ancestorScopes(scope string) []string {

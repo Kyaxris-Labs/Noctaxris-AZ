@@ -62,6 +62,16 @@ func TestDirectoryReadsRequireDirectoryRole(t *testing.T) {
 		"/beta/directoryRoles/" + seededGARoleID + "/members",
 		"/v1.0/roleManagement/directory/roleDefinitions",
 		"/v1.0/roleManagement/directory/roleAssignments",
+		"/v1.0/applications",
+		"/beta/applications",
+		"/v1.0/servicePrincipals",
+		"/beta/servicePrincipals",
+		"/v1.0/applications/55555555-5555-5555-5555-555555555555",
+		"/v1.0/applications/66666666-6666-6666-6666-666666666666",
+		"/v1.0/applications/55555555-5555-5555-5555-555555555555/federatedIdentityCredentials",
+		"/v1.0/servicePrincipals/77777777-7777-7777-7777-777777777777",
+		"/v1.0/servicePrincipals/66666666-6666-6666-6666-666666666666",
+		"/v1.0/servicePrincipals/77777777-7777-7777-7777-777777777777/appRoleAssignedTo",
 		"/api/Users",
 	}
 	for _, path := range denyList {
@@ -69,7 +79,7 @@ func TestDirectoryReadsRequireDirectoryRole(t *testing.T) {
 		if rec.Code != http.StatusForbidden || graphCode(t, rec) != "Authorization_RequestDenied" {
 			t.Fatalf("%s status=%d body=%s", path, rec.Code, rec.Body.String())
 		}
-		if strings.Contains(rec.Body.String(), "lab-admin") || strings.Contains(rec.Body.String(), seededLabAdminID) || strings.Contains(rec.Body.String(), `"value"`) {
+		if strings.Contains(rec.Body.String(), "lab-admin") || strings.Contains(rec.Body.String(), "Lab App") || strings.Contains(rec.Body.String(), seededLabAdminID) || strings.Contains(rec.Body.String(), `"value"`) {
 			t.Fatalf("%s listed the directory: %s", path, rec.Body.String())
 		}
 	}
@@ -77,6 +87,12 @@ func TestDirectoryReadsRequireDirectoryRole(t *testing.T) {
 	ownerRec := graphAs(t, mux, owner, http.MethodGet, "/v1.0/users", "")
 	if ownerRec.Code != http.StatusForbidden || graphCode(t, ownerRec) != "Authorization_RequestDenied" {
 		t.Fatalf("subscription Owner status=%d body=%s", ownerRec.Code, ownerRec.Body.String())
+	}
+	for _, path := range []string{"/v1.0/applications", "/v1.0/servicePrincipals"} {
+		denied := graphAs(t, mux, owner, http.MethodGet, path, "")
+		if denied.Code != http.StatusForbidden || graphCode(t, denied) != "Authorization_RequestDenied" {
+			t.Fatalf("subscription Owner %s status=%d body=%s", path, denied.Code, denied.Body.String())
+		}
 	}
 
 	soap := graphAs(t, mux, user, http.MethodPost, "/provisioningwebservice.svc",
@@ -157,6 +173,12 @@ func TestDirectoryReadsRequireDirectoryRole(t *testing.T) {
 		if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), "lab-admin@lab.local") || !strings.Contains(listed.Body.String(), "lab-user@lab.local") {
 			t.Fatalf("directory role %s list %d %s", p.ID, listed.Code, listed.Body.String())
 		}
+		for _, path := range []string{"/v1.0/applications", "/beta/applications", "/v1.0/servicePrincipals", "/beta/servicePrincipals"} {
+			listed := graphAs(t, mux, p, http.MethodGet, path, "")
+			if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"value"`) {
+				t.Fatalf("directory role %s %s %d %s", p.ID, path, listed.Code, listed.Body.String())
+			}
+		}
 	}
 	adminGet := graphAs(t, mux, admin, http.MethodGet, "/v1.0/users/"+seededLabUserID, "")
 	if adminGet.Code != http.StatusOK || !strings.Contains(adminGet.Body.String(), "lab-user@lab.local") {
@@ -196,6 +218,104 @@ func TestDirectoryReadsRequireDirectoryRole(t *testing.T) {
 	ropcList := graphAs(t, mux, adminPrincipal, http.MethodGet, "/beta/users", "")
 	if ropcList.Code != http.StatusOK || !strings.Contains(ropcList.Body.String(), "lab-user@lab.local") {
 		t.Fatalf("ROPC admin list %d %s", ropcList.Code, ropcList.Body.String())
+	}
+}
+
+func TestGraphAppAndSPReadsRequireRoleOrOwnership(t *testing.T) {
+	st := openStore(t)
+	svc := &entra.Service{Store: st, TenantID: config.DefaultTenantID, PublicBase: "http://127.0.0.1:4599"}
+	mux := http.NewServeMux()
+	svc.Mount(mux)
+
+	appObj := "55555555-5555-5555-5555-555555555555"
+	appID := "66666666-6666-6666-6666-666666666666"
+	spID := "77777777-7777-7777-7777-777777777777"
+	otherOwner := "cccccccc-cccc-cccc-cccc-cccccccccccc"
+	userAdminID := "abababab-abab-abab-abab-abababababac"
+	owner := authn.Principal{ID: seededLabUserID, Audiences: []string{authn.AudienceGraph}}
+	other := authn.Principal{ID: otherOwner, Audiences: []string{authn.AudienceGraph}}
+	userAdmin := authn.Principal{ID: userAdminID, Audiences: []string{authn.AudienceGraph}}
+	appAdmin := authn.Principal{ID: "abababab-abab-abab-abab-abababababab", Audiences: []string{authn.AudienceGraph}}
+	spSelf := authn.Principal{ID: spID, Audiences: []string{authn.AudienceGraph}}
+
+	if err := st.AddOwner(appObj, seededLabUserID, "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddDirectoryRoleMember("99999999-9999-9999-9999-999999999999", appAdmin.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddDirectoryRoleMember("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", userAdminID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner can read its own app, its FIC list, and the app's service principal.
+	for _, item := range []struct {
+		path string
+		want int
+	}{
+		{"/v1.0/applications/" + appObj, http.StatusOK},
+		{"/v1.0/applications/" + appID, http.StatusOK},
+		{"/v1.0/applications/" + appObj + "/federatedIdentityCredentials", http.StatusOK},
+		{"/v1.0/servicePrincipals/" + spID, http.StatusOK},
+		{"/v1.0/servicePrincipals/" + appID, http.StatusOK},
+	} {
+		rec := graphAs(t, mux, owner, http.MethodGet, item.path, "")
+		if rec.Code != item.want {
+			t.Fatalf("owner %s status=%d body=%s", item.path, rec.Code, rec.Body.String())
+		}
+	}
+	for _, path := range []string{"/v1.0/applications", "/v1.0/servicePrincipals"} {
+		rec := graphAs(t, mux, owner, http.MethodGet, path, "")
+		if rec.Code != http.StatusForbidden || graphCode(t, rec) != "Authorization_RequestDenied" {
+			t.Fatalf("owner must not list %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := graphAs(t, mux, other, http.MethodGet, "/v1.0/applications/"+appObj, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("unrelated caller read owned app %d %s", rec.Code, rec.Body.String())
+	}
+
+	// User Administrator is a directory role but not an application reader.
+	for _, path := range []string{"/v1.0/applications", "/v1.0/servicePrincipals", "/v1.0/applications/" + appObj, "/v1.0/servicePrincipals/" + spID} {
+		rec := graphAs(t, mux, userAdmin, http.MethodGet, path, "")
+		if rec.Code != http.StatusForbidden || graphCode(t, rec) != "Authorization_RequestDenied" {
+			t.Fatalf("User Administrator %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Application Administrator lists and reads across the tenant.
+	for _, path := range []string{"/v1.0/applications", "/v1.0/servicePrincipals", "/v1.0/applications/" + appObj, "/v1.0/servicePrincipals/" + spID} {
+		rec := graphAs(t, mux, appAdmin, http.MethodGet, path, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("Application Administrator %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// directoryObjects/getByIds is a directory read too.
+	byIDsBody := `{"ids":["` + appObj + `","` + spID + `","` + seededLabUserID + `","33333333-3333-3333-3333-333333333333"]}`
+	if rec := graphAs(t, mux, owner, http.MethodPost, "/v1.0/directoryObjects/getByIds", byIDsBody); rec.Code != http.StatusForbidden || graphCode(t, rec) != "Authorization_RequestDenied" {
+		t.Fatalf("no-role getByIds %d %s", rec.Code, rec.Body.String())
+	}
+	byIDs := graphAs(t, mux, appAdmin, http.MethodPost, "/v1.0/directoryObjects/getByIds", byIDsBody)
+	if byIDs.Code != http.StatusOK || !strings.Contains(byIDs.Body.String(), `#microsoft.graph.application`) ||
+		!strings.Contains(byIDs.Body.String(), `#microsoft.graph.servicePrincipal`) ||
+		!strings.Contains(byIDs.Body.String(), `#microsoft.graph.user`) ||
+		!strings.Contains(byIDs.Body.String(), `#microsoft.graph.group`) ||
+		!strings.Contains(byIDs.Body.String(), "Lab App") {
+		t.Fatalf("getByIds %d %s", byIDs.Code, byIDs.Body.String())
+	}
+
+	// A service principal reads itself but cannot enumerate the directory or read other apps.
+	for _, path := range []string{"/v1.0/servicePrincipals/" + spID, "/v1.0/servicePrincipals/" + appID} {
+		rec := graphAs(t, mux, spSelf, http.MethodGet, path, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("SP self %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
+	for _, path := range []string{"/v1.0/servicePrincipals", "/v1.0/applications", "/v1.0/applications/" + appObj} {
+		rec := graphAs(t, mux, spSelf, http.MethodGet, path, "")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("SP self %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
 	}
 }
 

@@ -38,6 +38,9 @@ func (s *Service) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("GET /subscriptions/{subscriptionId}", s.getSubscription)
 	mux.HandleFunc("GET /subscriptions/{subscriptionId}/resources", s.listResources)
 	mux.HandleFunc("GET /subscriptions/{subscriptionId}/providers", s.listProviders)
+	mux.HandleFunc("GET /subscriptions/{subscriptionId}/providers/{namespace}", s.getProvider)
+	mux.HandleFunc("POST /subscriptions/{subscriptionId}/providers/{namespace}/register", s.registerProvider)
+	mux.HandleFunc("POST /subscriptions/{subscriptionId}/providers/{namespace}/unregister", s.registerProvider)
 	mux.HandleFunc("GET /subscriptions/{subscriptionId}/providers/Microsoft.Compute/virtualMachines", s.listSubProvider("Microsoft.Compute/virtualMachines"))
 	mux.HandleFunc("GET /subscriptions/{subscriptionId}/providers/Microsoft.KeyVault/vaults", s.listSubProvider("Microsoft.KeyVault/vaults"))
 	mux.HandleFunc("GET /subscriptions/{subscriptionId}/providers/Microsoft.Storage/storageAccounts", s.listStorageAccounts)
@@ -53,6 +56,7 @@ func (s *Service) Mount(mux *http.ServeMux) {
 	for _, seg := range []string{"resourcegroups", "resourceGroups"} {
 		mux.HandleFunc("GET /subscriptions/{subscriptionId}/"+seg+"/{resourceGroupName}", s.getResourceGroup)
 		mux.HandleFunc("PUT /subscriptions/{subscriptionId}/"+seg+"/{resourceGroupName}", s.putResourceGroup)
+		mux.HandleFunc("DELETE /subscriptions/{subscriptionId}/"+seg+"/{resourceGroupName}", s.deleteResourceGroup)
 		mux.HandleFunc("GET /subscriptions/{subscriptionId}/"+seg, s.listResourceGroups)
 	}
 }
@@ -273,6 +277,28 @@ func (s *Service) putResourceGroup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resourceGroupJSON(subID, name, location))
 }
 
+func (s *Service) deleteResourceGroup(w http.ResponseWriter, r *http.Request) {
+	if !requireAPIVersion(w, r) {
+		return
+	}
+	subID := r.PathValue("subscriptionId")
+	name := r.PathValue("resourceGroupName")
+	scope := "/subscriptions/" + subID + "/resourceGroups/" + name
+	if _, ok := s.require(w, r, "Microsoft.Resources/subscriptions/resourceGroups/delete", scope); !ok {
+		return
+	}
+	found, err := s.Store.DeleteResourceGroup(subID, name)
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return
+	}
+	if !found {
+		azerrors.WriteARM(w, http.StatusNotFound, "ResourceGroupNotFound", "Resource group '"+name+"' could not be found.")
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
 func (s *Service) listResourceGroups(w http.ResponseWriter, r *http.Request) {
 	if !requireAPIVersion(w, r) {
 		return
@@ -321,27 +347,37 @@ func (s *Service) listResources(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.require(w, r, "Microsoft.Resources/resources/read", scope); !ok {
 		return
 	}
-	rgs, err := s.Store.ListResourceGroups(subID)
-	if err != nil {
-		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
-		return
-	}
 	resources, err := s.Store.ListSubscriptionResources(subID)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return
 	}
-	value := make([]map[string]any, 0, len(rgs)+len(resources))
-	for _, rg := range rgs {
-		value = append(value, resourceGroupJSON(subID, rg.Name, rg.Location))
-	}
+	filter := r.URL.Query().Get("$filter")
+	rgFilter := parseEqualityFilter(filter, "resourceGroup")
+	typeFilter := parseEqualityFilter(filter, "resourceType")
+	locationFilter := parseEqualityFilter(filter, "location")
+	value := make([]map[string]any, 0, len(resources))
 	for _, res := range resources {
-		value = append(value, map[string]any{
+		rgName := resourceGroupFromID(res.ID)
+		if rgFilter != "" && !strings.EqualFold(rgName, rgFilter) {
+			continue
+		}
+		if typeFilter != "" && !strings.EqualFold(res.Type, typeFilter) {
+			continue
+		}
+		if locationFilter != "" && !strings.EqualFold(res.Location, locationFilter) {
+			continue
+		}
+		item := map[string]any{
 			"id":       res.ID,
 			"name":     res.Name,
 			"type":     res.Type,
 			"location": res.Location,
-		})
+		}
+		if rgName != "" {
+			item["resourceGroup"] = rgName
+		}
+		value = append(value, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"value": value})
 }
@@ -355,26 +391,9 @@ func (s *Service) listProviders(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.require(w, r, "Microsoft.Resources/providers/read", scope); !ok {
 		return
 	}
-	providers := []map[string]any{
-		{"namespace": "Microsoft.Storage", "registrationState": "Registered"},
-		{"namespace": "Microsoft.KeyVault", "registrationState": "Registered"},
-		{"namespace": "Microsoft.Authorization", "registrationState": "Registered"},
-		{"namespace": "Microsoft.ManagedIdentity", "registrationState": "Registered"},
-		{"namespace": "Microsoft.ServiceBus", "registrationState": "Registered"},
-		{"namespace": "Microsoft.Web", "registrationState": "Registered"},
-		{"namespace": "Microsoft.AppConfiguration", "registrationState": "Registered"},
-		{"namespace": "Microsoft.Insights", "registrationState": "Registered"},
-		{"namespace": "Microsoft.Compute", "registrationState": "Registered"},
-		{"namespace": "Microsoft.ContainerRegistry", "registrationState": "Registered"},
-		{"namespace": "Microsoft.ContainerService", "registrationState": "Registered"},
-		{"namespace": "Microsoft.Logic", "registrationState": "Registered"},
-		{"namespace": "Microsoft.Automation", "registrationState": "Registered"},
-		{"namespace": "Microsoft.Management", "registrationState": "Registered"},
-		{"namespace": "Microsoft.ResourceGraph", "registrationState": "Registered"},
-		{"namespace": "Microsoft.Security", "registrationState": "Registered"},
-		{"namespace": "Microsoft.App", "registrationState": "Registered"},
-		{"namespace": "Microsoft.DocumentDB", "registrationState": "Registered"},
-		{"namespace": "Microsoft.EventHub", "registrationState": "Registered"},
+	providers := make([]map[string]any, 0, len(builtinProviderNamespaces))
+	for _, ns := range providerNamespaces() {
+		providers = append(providers, providerJSON(subID, ns, "Registered"))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"value": providers})
 }

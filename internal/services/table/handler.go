@@ -35,6 +35,8 @@ type Handler struct {
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /table/{account}", h.listTables)
 	mux.HandleFunc("PUT /table/{account}/{table}", h.putTable)
+	mux.HandleFunc("PATCH /table/{account}/{table}", h.patchTablePathEntity)
+	mux.HandleFunc("MERGE /table/{account}/{table}", h.mergeTablePathEntity)
 	mux.HandleFunc("GET /table/{account}/{table}", h.getTableOrQuery)
 	mux.HandleFunc("DELETE /table/{account}/{table}", h.deleteTable)
 	mux.HandleFunc("POST /table/{account}/{table}", h.insertEntity)
@@ -42,6 +44,32 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("MERGE /table/{account}/{table}/{pk}/{rk}", h.mergeEntity)
 	mux.HandleFunc("GET /table/{account}/{table}/{pk}/{rk}", h.getEntity)
 	mux.HandleFunc("DELETE /table/{account}/{table}/{pk}/{rk}", h.deleteEntity)
+}
+
+func (h *Handler) patchTablePathEntity(w http.ResponseWriter, r *http.Request) {
+	h.writeTablePathEntity(w, r, true)
+}
+
+func (h *Handler) mergeTablePathEntity(w http.ResponseWriter, r *http.Request) {
+	h.writeTablePathEntity(w, r, true)
+}
+
+func (h *Handler) writeTablePathEntity(w http.ResponseWriter, r *http.Request, merge bool) {
+	account := r.PathValue("account")
+	rawTable := r.PathValue("table")
+	if !h.authorize(w, r, account) {
+		return
+	}
+	target, ok := parseODataSegment(rawTable)
+	if !ok || target.Kind != odataKindEntity {
+		if isStandardTableRequest(r) || strings.Contains(rawTable, "(") {
+			writeODataError(w, r, http.StatusBadRequest, "InvalidInput", "PartitionKey and RowKey are required.")
+			return
+		}
+		tableStorageError(w, r, http.StatusMethodNotAllowed, "UnsupportedHttpVerb", "The resource doesn't support the specified HTTP verb.")
+		return
+	}
+	h.serveODataWriteEntity(w, r, account, target.Table, target.PK, target.RK, merge)
 }
 
 func (h *Handler) listTables(w http.ResponseWriter, r *http.Request) {
@@ -67,6 +95,14 @@ func (h *Handler) putTable(w http.ResponseWriter, r *http.Request) {
 	if !h.authorize(w, r, account) {
 		return
 	}
+	if target, ok := parseODataSegment(tableName); ok && target.Kind == odataKindEntity {
+		h.serveODataWriteEntity(w, r, account, target.Table, target.PK, target.RK, false)
+		return
+	}
+	if strings.Contains(tableName, "(") || isStandardTableRequest(r) {
+		writeODataError(w, r, http.StatusBadRequest, "InvalidInput", "The request URI is not valid.")
+		return
+	}
 	if err := h.Store.CreateTable(account, tableName); err != nil {
 		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
@@ -80,6 +116,16 @@ func (h *Handler) deleteTable(w http.ResponseWriter, r *http.Request) {
 	if !h.authorize(w, r, account) {
 		return
 	}
+	if target, ok := parseODataSegment(tableName); ok {
+		switch target.Kind {
+		case odataKindTable:
+			h.serveODataDeleteTable(w, r, account, target.Table)
+			return
+		case odataKindEntity:
+			h.serveODataDeleteEntity(w, r, account, target.Table, target.PK, target.RK)
+			return
+		}
+	}
 	if err := h.Store.DeleteTable(account, tableName); err != nil {
 		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
@@ -91,6 +137,27 @@ func (h *Handler) getTableOrQuery(w http.ResponseWriter, r *http.Request) {
 	account := r.PathValue("account")
 	tableName := r.PathValue("table")
 	if !h.authorize(w, r, account) {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(tableName), "Tables") {
+		h.serveODataListTables(w, r, account)
+		return
+	}
+	if target, ok := parseODataSegment(tableName); ok {
+		switch target.Kind {
+		case odataKindTable:
+			h.serveODataGetTable(w, r, account, target.Table)
+			return
+		case odataKindEntities:
+			h.serveODataQueryEntities(w, r, account, target.Table)
+			return
+		case odataKindEntity:
+			h.serveODataGetEntity(w, r, account, target.Table, target.PK, target.RK)
+			return
+		}
+	}
+	if isStandardTableRequest(r) {
+		h.serveODataQueryEntities(w, r, account, tableName)
 		return
 	}
 	filter := r.URL.Query().Get("$filter")
@@ -128,6 +195,18 @@ func (h *Handler) insertEntity(w http.ResponseWriter, r *http.Request) {
 	account := r.PathValue("account")
 	tableName := r.PathValue("table")
 	if !h.authorize(w, r, account) {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(tableName), "Tables") {
+		h.serveODataCreateTable(w, r, account)
+		return
+	}
+	if isStandardTableRequest(r) {
+		if strings.Contains(tableName, "(") {
+			writeODataError(w, r, http.StatusBadRequest, "InvalidInput", "The request URI is not valid.")
+			return
+		}
+		h.serveODataInsertEntity(w, r, account, tableName)
 		return
 	}
 	props, pk, rk, err := readEntityBody(r)
@@ -236,29 +315,39 @@ func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, account stri
 		return h.authorizeSAS(w, r, account)
 	}
 	if acct, sig, ok := authn.ParseSharedKeyAuthorization(r.Header.Get("Authorization")); ok {
-		if acct != account {
-			azerrors.StorageError(w, http.StatusForbidden, "AuthenticationFailed", "account name mismatch")
-			return false
-		}
 		key, found, err := h.Store.GetStorageAccountKey(account)
 		if err != nil {
-			azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+			tableStorageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 			return false
 		}
 		if !found {
-			azerrors.StorageError(w, http.StatusNotFound, "AccountNotFound", "storage account not found")
+			tableStorageError(w, r, http.StatusNotFound, "AccountNotFound", "storage account not found")
 			return false
 		}
-		if !authn.VerifyStorageSharedKey(key, authn.StorageStringToSign(r), sig) {
-			azerrors.StorageError(w, http.StatusForbidden, "AuthenticationFailed", "SharedKey signature invalid")
-			return false
+		if acct == account {
+			if !authn.VerifyStorageSharedKey(key, authn.StorageStringToSign(r), sig) {
+				tableStorageError(w, r, http.StatusForbidden, "AuthenticationFailed", "SharedKey signature invalid")
+				return false
+			}
+			return true
 		}
-		return true
+		// Some path-style SDK clients derive the signed account from the
+		// endpoint path ("service/account"). Keep the route account binding.
+		service := ""
+		if parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/"); len(parts) >= 2 {
+			service = parts[0]
+		}
+		if service != "" && acct == service+"/"+account &&
+			authn.VerifyStorageSharedKey(key, authn.StorageStringToSignWithAccount(r, acct), sig) {
+			return true
+		}
+		tableStorageError(w, r, http.StatusForbidden, "AuthenticationFailed", "account name mismatch")
+		return false
 	}
 	action := tableDataAction(r)
 	sub, rg, _, exists, err := h.Store.GetStorageAccountByName(account)
 	if err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+		tableStorageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return false
 	}
 	if !exists {
@@ -290,7 +379,7 @@ func (h *Handler) rejectUnresolvedAccount(w http.ResponseWriter, r *http.Request
 		azerrors.InvalidAuthenticationTokenAudience(w, "")
 		return
 	}
-	azerrors.StorageError(w, http.StatusNotFound, "AccountNotFound", "storage account not found")
+	tableStorageError(w, r, http.StatusNotFound, "AccountNotFound", "storage account not found")
 }
 
 func tableDataAction(r *http.Request) string {
@@ -310,16 +399,16 @@ func tableDataAction(r *http.Request) string {
 
 func (h *Handler) authorizeSAS(w http.ResponseWriter, r *http.Request, account string) bool {
 	if account == "" {
-		azerrors.StorageError(w, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
+		tableStorageError(w, r, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
 		return false
 	}
 	key, found, err := h.Store.GetStorageAccountKey(account)
 	if err != nil {
-		azerrors.StorageError(w, http.StatusInternalServerError, "InternalError", err.Error())
+		tableStorageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return false
 	}
 	if !found {
-		azerrors.StorageError(w, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
+		tableStorageError(w, r, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
 		return false
 	}
 	now := time.Now().UTC()
@@ -327,7 +416,7 @@ func (h *Handler) authorizeSAS(w http.ResponseWriter, r *http.Request, account s
 		now = h.Auth.Now()
 	}
 	if !authn.VerifyStorageSAS(key, r, now) {
-		azerrors.StorageError(w, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
+		tableStorageError(w, r, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
 		return false
 	}
 	return true
@@ -366,7 +455,7 @@ type errString string
 
 func (e errString) Error() string { return string(e) }
 
-var eqFilter = regexp.MustCompile(`(?i)(\w+)\s+eq\s+'([^']*)'`)
+var eqFilter = regexp.MustCompile(`(?i)([A-Za-z_][A-Za-z0-9_]*)\s+eq\s+(?:'((?:''|[^'])*)'|([^\s\)]+))`)
 
 func parseFilterLite(filter string) (pk, rk string, propEq map[string]string) {
 	propEq = map[string]string{}
@@ -374,10 +463,14 @@ func parseFilterLite(filter string) (pk, rk string, propEq map[string]string) {
 		return "", "", propEq
 	}
 	for _, m := range eqFilter.FindAllStringSubmatch(filter, -1) {
-		if len(m) != 3 {
+		if len(m) != 4 {
 			continue
 		}
-		key, val := m[1], m[2]
+		key := m[1]
+		val := strings.ReplaceAll(m[2], "''", "'")
+		if m[2] == "" && m[3] != "" {
+			val = strings.TrimSpace(m[3])
+		}
 		switch strings.ToLower(key) {
 		case "partitionkey":
 			pk = val

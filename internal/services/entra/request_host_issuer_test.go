@@ -67,7 +67,7 @@ func TestDiscoveryAndLabIssuerFollowRequestHost(t *testing.T) {
 	}
 }
 
-func TestFederatedCredentialMatchesLabIssuerAcrossHosts(t *testing.T) {
+func TestFederatedCredentialRequiresMatchingLabIssuerHost(t *testing.T) {
 	st := openStore(t)
 	svc := &entra.Service{
 		Store:             st,
@@ -96,27 +96,28 @@ func TestFederatedCredentialMatchesLabIssuerAcrossHosts(t *testing.T) {
 	if authn.ClaimString(claims, "iss") != pubIss {
 		t.Fatalf("minted iss=%v", claims["iss"])
 	}
-	if got := exchangeFIC(t, mux, appID, pubTok); got.Code != http.StatusOK {
-		t.Fatalf("loopback credential vs published iss %d %s", got.Code, got.Body.String())
+	if got := exchangeFIC(t, mux, appID, pubTok); got.Code != http.StatusUnauthorized {
+		t.Fatalf("published-host assertion matched loopback FIC %d %s", got.Code, got.Body.String())
+	}
+	loopTok := mintLabToken(t, mux, "127.0.0.1:4599", subLoop, aud)
+	if got := exchangeFIC(t, mux, appID, loopTok); got.Code != http.StatusOK {
+		t.Fatalf("exact loopback issuer rejected %d %s", got.Code, got.Body.String())
 	}
 
 	subPub := "repo:org/from-public"
 	if _, err := st.CreateFIC(appObj, "stored-public", pubIss, subPub, []string{aud}, ""); err != nil {
 		t.Fatal(err)
 	}
-	loopTok, err := svc.MintLabOIDCAssertion(subPub, aud)
-	if err != nil {
-		t.Fatal(err)
+	if got := exchangeFIC(t, mux, appID, pubTok); got.Code != http.StatusUnauthorized {
+		t.Fatalf("reused assertion for another subject matched %d %s", got.Code, got.Body.String())
 	}
-	_, loopClaims, err := authn.DecodeJWTUnverified(loopTok)
-	if err != nil {
-		t.Fatal(err)
+	pubTokForSub := mintLabToken(t, mux, publishedHost, subPub, aud)
+	if got := exchangeFIC(t, mux, appID, pubTokForSub); got.Code != http.StatusOK {
+		t.Fatalf("exact published issuer rejected %d %s", got.Code, got.Body.String())
 	}
-	if authn.ClaimString(loopClaims, "iss") != loopIss {
-		t.Fatalf("loopback minted iss=%v", loopClaims["iss"])
-	}
-	if got := exchangeFIC(t, mux, appID, loopTok); got.Code != http.StatusOK {
-		t.Fatalf("published credential vs loopback iss %d %s", got.Code, got.Body.String())
+	spoofTok := mintLabToken(t, mux, "evil.invalid", subPub, aud)
+	if got := exchangeFIC(t, mux, appID, spoofTok); got.Code != http.StatusUnauthorized {
+		t.Fatalf("spoofed Host assertion matched %d %s", got.Code, got.Body.String())
 	}
 
 	subOther := "repo:org/github"
@@ -126,6 +127,72 @@ func TestFederatedCredentialMatchesLabIssuerAcrossHosts(t *testing.T) {
 	otherTok := mintLabToken(t, mux, publishedHost, subOther, aud)
 	if got := exchangeFIC(t, mux, appID, otherTok); got.Code != http.StatusUnauthorized {
 		t.Fatalf("unrelated issuer %d %s", got.Code, got.Body.String())
+	}
+}
+
+func TestPinnedLabIssuerRejectsSpoofedIssuerHosts(t *testing.T) {
+	st := openStore(t)
+	const pinned = "https://ci.northbeam.dev/_lab/oidc-lab"
+	svc := &entra.Service{
+		Store:             st,
+		TenantID:          config.DefaultTenantID,
+		PublicBase:        "https://127.0.0.1:4599",
+		FollowRequestHost: true,
+		StripProduct:      true,
+		LabOIDCIssuer:     pinned,
+	}
+	mux := http.NewServeMux()
+	svc.Mount(mux)
+
+	appObj := "55555555-5555-5555-5555-555555555555"
+	appID := "66666666-6666-6666-6666-666666666666"
+	aud := "api://AzureADTokenExchange"
+	sub := "northbeam-deploy"
+	if _, err := st.CreateFIC(appObj, "northbeam", pinned, sub, []string{aud}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Discovery advertises the pinned issuer even when Host is spoofed.
+	disc := getJSON(t, mux, "/_lab/oidc-lab/.well-known/openid-configuration", "evil.invalid", true)
+	if disc["issuer"] != pinned {
+		t.Fatalf("issuer followed spoofed Host: %v", disc["issuer"])
+	}
+	if disc["token_endpoint"] != "https://evil.invalid/_lab/oidc-lab/token" {
+		t.Fatalf("token_endpoint=%v", disc["token_endpoint"])
+	}
+
+	// A token minted through a spoofed Host still carries the pinned issuer.
+	spoofHostTok := mintLabToken(t, mux, "evil.invalid", sub, aud)
+	_, claims, err := authn.DecodeJWTUnverified(spoofHostTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authn.ClaimString(claims, "iss") != pinned {
+		t.Fatalf("Host header changed minted iss=%v", claims["iss"])
+	}
+	if got := exchangeFIC(t, mux, appID, spoofHostTok); got.Code != http.StatusOK {
+		t.Fatalf("pinned issuer token rejected %d %s", got.Code, got.Body.String())
+	}
+
+	// Assertions with any other host, scheme, or port are rejected by FIC match.
+	for _, origin := range []string{
+		"http://127.0.0.1:4599",
+		"https://127.0.0.1:4599",
+		"https://localhost:4599",
+		"https://ci.northbeam.dev:4599",
+		"http://ci.northbeam.dev",
+		"https://evil.invalid",
+	} {
+		service := &entra.Service{
+			Store: st, TenantID: config.DefaultTenantID, PublicBase: origin, StripProduct: true,
+		}
+		tok, err := service.MintLabOIDCAssertion(sub, aud)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := exchangeFIC(t, mux, appID, tok); got.Code != http.StatusUnauthorized {
+			t.Fatalf("spoofed issuer %s accepted %d %s", origin, got.Code, got.Body.String())
+		}
 	}
 }
 

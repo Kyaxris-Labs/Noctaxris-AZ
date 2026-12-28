@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/azerrors"
+	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/config"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authn"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/store"
 )
@@ -58,6 +60,24 @@ func (s *Service) tokenAudience(r *http.Request) string {
 
 func normalizeTokenAudience(audience string) string {
 	audience = strings.TrimSpace(audience)
+	if audience == "" {
+		return ""
+	}
+	// Drop standard OIDC scopes that clients such as Azure CLI/MSAL add next to
+	// the resource scope. Multiple resource scopes keep the first resource token
+	// and never inherit a trailing /.default from the last token.
+	kept := make([]string, 0, 2)
+	for _, field := range strings.Fields(audience) {
+		switch strings.ToLower(field) {
+		case "openid", "profile", "email", "offline_access":
+			continue
+		}
+		kept = append(kept, field)
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	audience = strings.Join(kept, " ")
 	audience = strings.TrimSuffix(audience, "/.default")
 	if i := strings.IndexByte(audience, ' '); i > 0 {
 		audience = audience[:i]
@@ -65,12 +85,49 @@ func normalizeTokenAudience(audience string) string {
 	return strings.TrimRight(strings.TrimSpace(audience), "/")
 }
 
+// requestClientID returns the form client_id or HTTP Basic username.
+func requestClientID(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(r.Form.Get("client_id")); id != "" {
+		return id
+	}
+	id, _, ok := basicClientAuth(r)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(id)
+}
+
+// basicClientAuth parses HTTP Basic client credentials (RFC 6749 form-urlencoding allowed).
+func basicClientAuth(r *http.Request) (clientID, secret string, ok bool) {
+	if r == nil {
+		return "", "", false
+	}
+	rawID, rawSecret, ok := r.BasicAuth()
+	if !ok {
+		return "", "", false
+	}
+	decode := func(v string) string {
+		if decoded, err := url.QueryUnescape(v); err == nil {
+			return decoded
+		}
+		return v
+	}
+	return strings.TrimSpace(decode(rawID)), strings.TrimSpace(decode(rawSecret)), true
+}
+
 func (s *Service) writeToken(w http.ResponseWriter, r *http.Request, principalID, audience string, withRefresh bool) {
 	// Conditional Access must use the request client_id; do not substitute principalID
 	// (omitted client_id must not evade application-scoped policies).
-	clientID := strings.TrimSpace(r.Form.Get("client_id"))
+	clientID := requestClientID(r)
 	if s.conditionalAccessBlocked(r, clientID) {
 		s.writeConditionalAccessDenied(w)
+		return
+	}
+	if audience != "" && !s.isSupportedTokenAudienceForRequest(r, audience) {
+		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_scope", "The requested scope or resource is not supported.")
 		return
 	}
 	token, expiresIn, err := s.mintAccessToken(principalID, audience, s.origin(r))
@@ -90,7 +147,7 @@ func (s *Service) writeToken(w http.ResponseWriter, r *http.Request, principalID
 	if withRefresh {
 		rt := store.RandomToken(32)
 		exp := s.now().Add(refreshTTL)
-		if err := s.Store.PutRefreshToken(authn.HashToken(rt), principalID, audience, exp); err != nil {
+		if err := s.Store.PutRefreshTokenForClient(authn.HashToken(rt), clientID, principalID, audience, exp); err != nil {
 			azerrors.WriteOAuth(w, http.StatusInternalServerError, "server_error", err.Error())
 			return
 		}
@@ -99,22 +156,36 @@ func (s *Service) writeToken(w http.ResponseWriter, r *http.Request, principalID
 	writeJSON(w, http.StatusOK, body)
 }
 
-// MintRefreshToken stores an audience-bound refresh token and returns the raw value.
+// MintRefreshToken stores an audience-bound refresh token for a standalone user.
+// The seeded user object id is also the refresh token's client binding.
 func (s *Service) MintRefreshToken(principalID, audience string) (string, error) {
 	principalID = strings.TrimSpace(principalID)
+	return s.MintRefreshTokenForClient(principalID, audience, principalID)
+}
+
+// MintRefreshTokenForClient stores an audience- and client-bound refresh token.
+func (s *Service) MintRefreshTokenForClient(principalID, audience, clientID string) (string, error) {
+	principalID = strings.TrimSpace(principalID)
 	audience = normalizeTokenAudience(audience)
+	clientID = strings.TrimSpace(clientID)
 	if principalID == "" || audience == "" {
 		return "", fmt.Errorf("refresh token: principal and audience are required")
 	}
 	rt := store.RandomToken(32)
-	if err := s.Store.PutRefreshToken(authn.HashToken(rt), principalID, audience, s.now().Add(refreshTTL)); err != nil {
+	if err := s.Store.PutRefreshTokenForClient(authn.HashToken(rt), clientID, principalID, audience, s.now().Add(refreshTTL)); err != nil {
 		return "", err
 	}
 	return rt, nil
 }
 
 func (s *Service) tokenClientCredentials(w http.ResponseWriter, r *http.Request) {
-	clientID := strings.TrimSpace(r.Form.Get("client_id"))
+	clientID := requestClientID(r)
+	secret := strings.TrimSpace(r.Form.Get("client_secret"))
+	if secret == "" {
+		if _, basicSecret, ok := basicClientAuth(r); ok {
+			secret = basicSecret
+		}
+	}
 	assertion := strings.TrimSpace(r.Form.Get("client_assertion"))
 	assertionTyp := strings.TrimSpace(r.Form.Get("client_assertion_type"))
 	if assertion != "" {
@@ -133,7 +204,6 @@ func (s *Service) tokenClientCredentials(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if assertion == "" {
-		secret := strings.TrimSpace(r.Form.Get("client_secret"))
 		if secret == "" {
 			azerrors.WriteOAuth(w, http.StatusUnauthorized, "invalid_client", "AADSTS7000218: The request body must contain the following parameter: 'client_assertion' or 'client_secret'.")
 			return
@@ -148,8 +218,17 @@ func (s *Service) tokenClientCredentials(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	s.recordServicePrincipalSignIn(r, clientID, s.tokenAudience(r))
-	s.writeToken(w, r, clientID, s.tokenAudience(r), false)
+	audience := s.tokenAudience(r)
+	if audience == "" {
+		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_request", "scope or resource is required for client_credentials")
+		return
+	}
+	if !s.isSupportedTokenAudienceForRequest(r, audience) {
+		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_scope", "The requested scope or resource is not supported.")
+		return
+	}
+	s.recordServicePrincipalSignIn(r, clientID, audience)
+	s.writeToken(w, r, clientID, audience, false)
 }
 
 func (s *Service) clientSecretMatches(clientID, secret string) (bool, error) {
@@ -223,6 +302,10 @@ func (s *Service) tokenOnBehalfOf(w http.ResponseWriter, r *http.Request) {
 		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_grant", "assertion audience must be Azure Resource Manager")
 		return
 	}
+	if s.principalIsApplication(id) {
+		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_grant", "assertion must be a delegated user access token")
+		return
+	}
 	audience := s.tokenAudience(r)
 	switch audience {
 	case authn.AudienceVault, authn.AudienceStorage:
@@ -260,13 +343,22 @@ func (s *Service) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_request", "refresh_token is required")
 		return
 	}
-	id, storedAud, ok, err := s.Store.LookupRefreshToken(authn.HashToken(rt), s.now())
+	clientID := requestClientID(r)
+	if clientID == "" {
+		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_request", "client_id is required for refresh_token grant")
+		return
+	}
+	id, storedAud, storedClientID, ok, err := s.Store.LookupRefreshTokenBinding(authn.HashToken(rt), s.now())
 	if err != nil {
 		azerrors.WriteOAuth(w, http.StatusInternalServerError, "server_error", err.Error())
 		return
 	}
 	if !ok {
 		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_grant", "refresh_token is invalid or expired")
+		return
+	}
+	if strings.TrimSpace(storedClientID) == "" || !strings.EqualFold(strings.TrimSpace(storedClientID), clientID) {
+		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_grant", "refresh_token was not issued to this client")
 		return
 	}
 	requested := s.tokenAudience(r)
@@ -276,6 +368,45 @@ func (s *Service) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeToken(w, r, id, storedAud, true)
+}
+
+// isSupportedTokenAudienceForRequest accepts the built-in lab resource audiences
+// plus the configured/request local origin as the Microsoft Graph resource id
+// alias used by Azure CLI / Az PowerShell cloud registration.
+func (s *Service) isSupportedTokenAudienceForRequest(r *http.Request, audience string) bool {
+	if authn.IsSupportedAudience(audience) {
+		return true
+	}
+	aud := strings.TrimSpace(audience)
+	if aud == "" {
+		return false
+	}
+	audNorm, ok := config.NormalizeIssuerURL(aud)
+	if !ok {
+		return false
+	}
+	for _, origin := range []string{s.base(), s.origin(r)} {
+		if originNorm, ok := config.NormalizeIssuerURL(origin); ok && audNorm == originNorm {
+			return true
+		}
+	}
+	return false
+}
+
+// principalIsApplication reports whether id resolves to an app registration or
+// service principal, i.e. a client-credentials (app-only) token principal.
+func (s *Service) principalIsApplication(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" || s == nil || s.Store == nil {
+		return false
+	}
+	if _, ok, err := s.Store.GetServicePrincipal(id); err == nil && ok {
+		return true
+	}
+	if _, _, _, ok, err := s.Store.ResolveEntraApp(s.appTenant(), id); err == nil && ok {
+		return true
+	}
+	return false
 }
 
 func (s *Service) handleDeviceCode(w http.ResponseWriter, r *http.Request) {
