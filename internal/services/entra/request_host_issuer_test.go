@@ -16,7 +16,7 @@ import (
 
 const publishedHost = "203.0.113.10:59991"
 
-func TestDiscoveryAndLabIssuerFollowRequestHost(t *testing.T) {
+func TestDiscoveryIssuerCanonicalAndEndpointsFollowRequestHost(t *testing.T) {
 	st := openStore(t)
 	svc := &entra.Service{
 		Store:             st,
@@ -28,8 +28,9 @@ func TestDiscoveryAndLabIssuerFollowRequestHost(t *testing.T) {
 	svc.Mount(mux)
 
 	origin := "http://" + publishedHost
+	canonicalIssuer := "https://login.microsoftonline.com/" + config.DefaultTenantID + "/v2.0"
 	disc := getJSON(t, mux, "/"+config.DefaultTenantID+"/v2.0/.well-known/openid-configuration", publishedHost, false)
-	if disc["issuer"] != origin+"/"+config.DefaultTenantID+"/v2.0" {
+	if disc["issuer"] != canonicalIssuer {
 		t.Fatalf("issuer=%v", disc["issuer"])
 	}
 	if disc["token_endpoint"] != origin+"/"+config.DefaultTenantID+"/oauth2/v2.0/token" {
@@ -38,7 +39,7 @@ func TestDiscoveryAndLabIssuerFollowRequestHost(t *testing.T) {
 
 	tlsDisc := getJSON(t, mux, "/"+config.DefaultTenantID+"/v2.0/.well-known/openid-configuration", publishedHost, true)
 	httpsOrigin := "https://" + publishedHost
-	if tlsDisc["issuer"] != httpsOrigin+"/"+config.DefaultTenantID+"/v2.0" {
+	if tlsDisc["issuer"] != canonicalIssuer {
 		t.Fatalf("tls issuer=%v", tlsDisc["issuer"])
 	}
 	if tlsDisc["token_endpoint"] != httpsOrigin+"/"+config.DefaultTenantID+"/oauth2/v2.0/token" {

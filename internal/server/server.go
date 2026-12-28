@@ -277,6 +277,12 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.published != nil && !s.cfg.PinPublicOrigin() {
 			s.published.Note(r.Host)
+			if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); forwarded != "" {
+				if i := strings.IndexByte(forwarded, ','); i >= 0 {
+					forwarded = forwarded[:i]
+				}
+				s.published.Note(forwarded)
+			}
 		}
 		reqID := r.Header.Get(requestIDHeader)
 		if reqID == "" {

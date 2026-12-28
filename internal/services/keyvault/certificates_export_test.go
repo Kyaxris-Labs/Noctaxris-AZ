@@ -2,7 +2,9 @@ package keyvault_test
 
 import (
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -11,6 +13,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	jose "github.com/go-jose/go-jose/v4"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/config"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authn"
@@ -136,10 +140,18 @@ func TestCertificateExportableSecretSignsClientAssertion(t *testing.T) {
 		t.Fatal(err)
 	}
 	tokenURL := "http://127.0.0.1:4599/" + config.DefaultTenantID + "/oauth2/v2.0/token"
-	assertion, err := authn.EncodeRS256JWT(priv, "kv", map[string]any{
+	spki, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thumb := sha256.Sum256(spki)
+	assertion, err := signKVClientAssertion(priv, "kv", map[string]string{
+		"x5t#S256": base64.RawURLEncoding.EncodeToString(thumb[:]),
+	}, map[string]any{
 		"iss": appID,
 		"sub": appID,
 		"aud": tokenURL,
+		"jti": "kv-assertion-1",
 		"nbf": float64(1),
 		"exp": float64(4102444800),
 	})
@@ -160,6 +172,30 @@ func TestCertificateExportableSecretSignsClientAssertion(t *testing.T) {
 	if tokRec.Code != http.StatusOK {
 		t.Fatalf("client_assertion %d %s", tokRec.Code, tokRec.Body.String())
 	}
+}
+
+func signKVClientAssertion(key *rsa.PrivateKey, kid string, extraHeaders map[string]string, claims map[string]any) (string, error) {
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	jwk := jose.JSONWebKey{Key: key, KeyID: kid, Algorithm: string(jose.RS256), Use: "sig"}
+	opts := (&jose.SignerOptions{}).WithType("JWT")
+	if kid != "" {
+		opts = opts.WithHeader("kid", kid)
+	}
+	for k, v := range extraHeaders {
+		opts = opts.WithHeader(jose.HeaderKey(k), v)
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: &jwk}, opts)
+	if err != nil {
+		return "", err
+	}
+	obj, err := signer.Sign(payload)
+	if err != nil {
+		return "", err
+	}
+	return obj.CompactSerialize()
 }
 
 func parseRSAPrivatePEM(raw string) (*rsa.PrivateKey, error) {

@@ -23,8 +23,9 @@ func TestServerDiscoveryFollowsRequestHost(t *testing.T) {
 	t.Cleanup(hs.Close)
 
 	origin := "http://203.0.113.10:59991"
+	canonicalIssuer := "https://login.microsoftonline.com/" + config.DefaultTenantID + "/v2.0"
 	disc := fetchDiscovery(t, hs, "/"+config.DefaultTenantID+"/v2.0/.well-known/openid-configuration", "203.0.113.10:59991")
-	if disc["issuer"] != origin+"/"+config.DefaultTenantID+"/v2.0" {
+	if disc["issuer"] != canonicalIssuer {
 		t.Fatalf("issuer=%v", disc["issuer"])
 	}
 	if disc["token_endpoint"] != origin+"/"+config.DefaultTenantID+"/oauth2/v2.0/token" {
@@ -41,7 +42,7 @@ func TestServerDiscoveryFollowsRequestHost(t *testing.T) {
 	tlsSrv := httptest.NewTLSServer(srv.Handler())
 	t.Cleanup(tlsSrv.Close)
 	tlsDisc := fetchDiscovery(t, tlsSrv, "/"+config.DefaultTenantID+"/v2.0/.well-known/openid-configuration", "203.0.113.10:59991")
-	if tlsDisc["issuer"] != "https://203.0.113.10:59991/"+config.DefaultTenantID+"/v2.0" {
+	if tlsDisc["issuer"] != canonicalIssuer {
 		t.Fatalf("tls issuer=%v", tlsDisc["issuer"])
 	}
 	if tlsDisc["token_endpoint"] != "https://203.0.113.10:59991/"+config.DefaultTenantID+"/oauth2/v2.0/token" {

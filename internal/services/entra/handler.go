@@ -13,18 +13,22 @@ import (
 	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/azerrors"
+	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/config"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authn"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/store"
 )
 
-const defaultExpiresIn = 3600
+const (
+	defaultExpiresIn         = 3600
+	defaultEntraIssuerOrigin = "https://login.microsoftonline.com"
+)
 
 // Service serves Microsoft Entra ID OAuth2 / OIDC theatre.
 type Service struct {
 	Store             *store.Store
 	TenantID          string
 	PublicBase        string // e.g. http://127.0.0.1:4599
-	FollowRequestHost bool   // advertise request Host in discovery and lab iss
+	FollowRequestHost bool   // advertise request Host in discovery endpoints and lab iss
 	StripProduct      bool   // prefer /_lab/oidc-lab issuer when true
 	LabOIDCIssuer     string // pinned lab OIDC issuer URL (issuer identity and minted iss)
 	Now               func() time.Time
@@ -110,32 +114,56 @@ func (s *Service) MintAccessTokenForIdentity(principalID, clientID, audience str
 	return s.mintAccessTokenIdentity(principalID, clientID, audience, s.base())
 }
 
-// MintAccessTokenForIdentityFromRequest mints a managed-identity token using
-// the client-facing request origin. Internal loopback requests fall back to
-// the configured public base or the public Entra issuer origin so an internal
-// listener address never appears in the token `iss` claim.
-func (s *Service) MintAccessTokenForIdentityFromRequest(principalID, clientID, audience string, r *http.Request) (token string, expiresIn int, err error) {
-	origin := s.origin(r)
-	if isLoopbackHTTPOrigin(origin) {
-		if base := s.base(); !isLoopbackHTTPOrigin(base) {
-			origin = base
-		} else {
-			origin = "https://login.microsoftonline.com"
+// EntraIssuerOrigin is the single origin used in every Entra access-token
+// `iss` and in Entra OIDC metadata. A configured non-loopback public base is
+// kept; otherwise the public Microsoft identity host is used so tokens minted
+// from live requests, IMDS, device flows, and provisioning share one issuer.
+func (s *Service) EntraIssuerOrigin() string {
+	base := strings.TrimRight(strings.TrimSpace(s.base()), "/")
+	if base == "" || isLoopbackHTTPOrigin(base) {
+		return defaultEntraIssuerOrigin
+	}
+	return base
+}
+
+// CanonicalEntraIssuer is the only Entra v2 issuer this deployment emits.
+func (s *Service) CanonicalEntraIssuer() string {
+	return s.EntraIssuerOrigin() + "/" + s.appTenant() + "/v2.0"
+}
+
+// normalizeGraphAudience maps a local-origin audience alias accepted for Azure
+// CLI/Az PowerShell Graph resource registration to the canonical Graph
+// resource. Standard Azure audiences are preserved.
+func (s *Service) normalizeGraphAudience(audience, origin string) string {
+	if authn.IsSupportedAudience(audience) {
+		return audience
+	}
+	audNorm, ok := config.NormalizeIssuerURL(audience)
+	if !ok {
+		return audience
+	}
+	if strings.TrimSpace(origin) == "" {
+		origin = s.base()
+	}
+	for _, candidate := range []string{origin, s.base()} {
+		originNorm, ok := config.NormalizeIssuerURL(candidate)
+		if ok && audNorm == originNorm {
+			return authn.AudienceGraph
 		}
 	}
-	return s.mintAccessTokenIdentity(principalID, clientID, audience, origin)
+	return audience
+}
+
+// MintAccessTokenForIdentityFromRequest mints a managed identity token with the
+// canonical Entra issuer regardless of the internal listener address.
+func (s *Service) MintAccessTokenForIdentityFromRequest(principalID, clientID, audience string, r *http.Request) (token string, expiresIn int, err error) {
+	return s.mintAccessTokenIdentity(principalID, clientID, audience, s.origin(r))
 }
 
 // MintAccessTokenForProvisioning issues an access token for a seeded principal
-// where no external request origin exists yet. A configured non-loopback public
-// base is kept; otherwise the public Entra issuer origin is used instead of the
-// internal loopback listener.
+// with the canonical Entra issuer so pre-minted and live tokens match.
 func (s *Service) MintAccessTokenForProvisioning(principalID, audience string) (token string, expiresIn int, err error) {
-	origin := s.base()
-	if isLoopbackHTTPOrigin(origin) {
-		origin = "https://login.microsoftonline.com"
-	}
-	return s.mintAccessToken(principalID, audience, origin)
+	return s.mintAccessToken(principalID, audience, "")
 }
 
 func (s *Service) mintAccessToken(principalID, audience, origin string) (token string, expiresIn int, err error) {
@@ -174,13 +202,10 @@ func (s *Service) mintAccessTokenForClaims(oid, appID, audience, origin string) 
 	if err != nil {
 		return "", 0, err
 	}
+	audience = s.normalizeGraphAudience(audience, origin)
 	now := s.now()
 	exp := now.Add(time.Duration(defaultExpiresIn) * time.Second)
-	origin = strings.TrimRight(strings.TrimSpace(origin), "/")
-	if origin == "" {
-		origin = s.base()
-	}
-	iss := origin + "/" + s.TenantID + "/v2.0"
+	iss := s.CanonicalEntraIssuer()
 	claims := map[string]any{
 		"iss":   iss,
 		"iat":   now.Unix(),
@@ -301,11 +326,12 @@ func (s *Service) handleOIDCDiscovery(w http.ResponseWriter, r *http.Request) {
 	tenant := s.pathTenant(r)
 	base := s.origin(r)
 	v2 := strings.Contains(r.URL.Path, "/v2.0/")
-	issuer := base + "/" + tenant
+	// Endpoints follow the request origin so clients can reach this instance;
+	// the issuer stays canonical and matches every access token `iss`.
+	issuer := s.CanonicalEntraIssuer()
 	tokenPath := base + "/" + tenant + "/oauth2/token"
 	jwksPath := base + "/" + tenant + "/discovery/keys"
 	if v2 {
-		issuer += "/v2.0"
 		tokenPath = base + "/" + tenant + "/oauth2/v2.0/token"
 		jwksPath = base + "/" + tenant + "/discovery/v2.0/keys"
 	}
@@ -333,10 +359,6 @@ func (s *Service) handleJWKS(w http.ResponseWriter, r *http.Request) {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return
 	}
-	tenant := s.pathTenant(r)
-	if tenant == "" {
-		tenant = s.appTenant()
-	}
 	pub := priv.PublicKey
 	n := base64.RawURLEncoding.EncodeToString(pub.N.Bytes())
 	eBytes := make([]byte, 8)
@@ -346,7 +368,7 @@ func (s *Service) handleJWKS(w http.ResponseWriter, r *http.Request) {
 		i++
 	}
 	e := base64.RawURLEncoding.EncodeToString(eBytes[i:])
-	issuer := s.origin(r) + "/" + tenant + "/v2.0"
+	issuer := s.CanonicalEntraIssuer()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"keys": []map[string]any{{
 			"kty":    "RSA",

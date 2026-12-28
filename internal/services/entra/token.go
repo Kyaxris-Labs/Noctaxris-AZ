@@ -130,7 +130,9 @@ func (s *Service) writeToken(w http.ResponseWriter, r *http.Request, principalID
 		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_scope", "The requested scope or resource is not supported.")
 		return
 	}
-	token, expiresIn, err := s.mintAccessToken(principalID, audience, s.origin(r))
+	origin := s.origin(r)
+	audience = s.normalizeGraphAudience(audience, origin)
+	token, expiresIn, err := s.mintAccessToken(principalID, audience, origin)
 	if err != nil {
 		azerrors.WriteOAuth(w, http.StatusInternalServerError, "server_error", err.Error())
 		return

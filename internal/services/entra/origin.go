@@ -6,9 +6,10 @@ import (
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/config"
 )
 
-// origin is the advertised scheme and host for discovery and issuer URLs.
-// FollowRequestHost uses the request Host (http unless r.TLS is set).
-// An empty Host, or FollowRequestHost false, falls back to PublicBase.
+// origin is the advertised scheme and host for discovery endpoints, Graph
+// links, and the lab OIDC issuer. FollowRequestHost uses the request Host
+// (http unless r.TLS is set). An empty Host, or FollowRequestHost false,
+// falls back to PublicBase. The Entra issuer itself uses EntraIssuerOrigin.
 func (s *Service) origin(r *http.Request) string {
 	if s.FollowRequestHost {
 		if o := config.OriginFromRequest(r); o != "" {

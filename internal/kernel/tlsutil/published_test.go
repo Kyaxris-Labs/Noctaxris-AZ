@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -44,10 +45,45 @@ func TestPublishedCertAddsRequestIP(t *testing.T) {
 	if !hasIP(leaf, "127.0.0.1") {
 		t.Fatal("loopback ip missing from initial leaf")
 	}
-	for _, name := range leaf.DNSNames {
-		if name == "login.microsoftonline.com" {
-			t.Fatal("dns host from a request must not be signed")
-		}
+	if !hasDNS(leaf, "login.microsoftonline.com") {
+		t.Fatalf("dns host from a request was not signed: %v", leaf.DNSNames)
+	}
+
+	pc.Note("briefing.example.test:8080")
+	cert, err = pc.GetCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err = x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasDNS(leaf, "briefing.example.test") {
+		t.Fatalf("dns request host was not signed: %v", leaf.DNSNames)
+	}
+	// SNI is added before the handshake completes, without a prior request.
+	cert, err = pc.GetCertificate(&tls.ClientHelloInfo{ServerName: "api.dynamic.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err = x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasDNS(leaf, "api.dynamic.example") {
+		t.Fatalf("SNI name was not signed: %v", leaf.DNSNames)
+	}
+	// Invalid SNI values are not signed.
+	cert, err = pc.GetCertificate(&tls.ClientHelloInfo{ServerName: "bad host!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err = x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasDNS(leaf, "bad host!") {
+		t.Fatalf("invalid SNI signed: %v", leaf.DNSNames)
 	}
 
 	pc.Note("198.51.100.20:59991")
@@ -113,6 +149,76 @@ func TestPublishedCertSecondHandshakeMatchesDialedIP(t *testing.T) {
 	}
 	if err := httpGet(addr, &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}); err != nil {
 		t.Fatalf("verified dial to %s: %v", addr, err)
+	}
+}
+
+func hasDNS(leaf *x509.Certificate, want string) bool {
+	for _, name := range leaf.DNSNames {
+		if name == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestPublishedCertSNIHandshakeValidates(t *testing.T) {
+	dir := t.TempDir()
+	paths, err := EnsureListenCert(dir, time.Now().UTC().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := OpenPublishedCerts(paths)
+	if err != nil || pc == nil {
+		t.Fatalf("open: %v %v", pc, err)
+	}
+	caPEM, err := os.ReadFile(paths.CACert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		t.Fatal("ca pool")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	tlsLn := tls.NewListener(ln, &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: pc.GetCertificate,
+	})
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer srv.Close()
+
+	conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		RootCAs:    pool,
+		ServerName: "dynamic.example.test",
+		MinVersion: tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("SNI handshake failed: %v", err)
+	}
+	req := &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/"}}
+	if err := req.Write(conn); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	conn.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %s", resp.Status)
 	}
 }
 

@@ -71,6 +71,7 @@ func (s *Service) mountGraph(mux *http.ServeMux) {
 		mux.HandleFunc("POST "+p+"/directoryObjects/getByIds", s.handleDirectoryObjectsGetByIDs)
 		mux.HandleFunc("GET "+p+"/{path...}", s.handleGraphUnknown)
 		mux.HandleFunc("POST "+p+"/{path...}", s.handleGraphUnknownPost)
+		mux.HandleFunc(p+"/{path...}", s.handleGraphUnknownMethod)
 	}
 }
 
@@ -623,6 +624,9 @@ func (s *Service) handleGraphUnknown(w http.ResponseWriter, r *http.Request) {
 	if !s.requireGraph(w, r) {
 		return
 	}
+	if s.rejectGraphMethodMismatch(w, r) {
+		return
+	}
 	rest := strings.Trim(r.PathValue("path"), "/")
 	if strings.Contains(rest, "applications(appId=") {
 		id := store.NormalizeAppIdFilter(rest)
@@ -638,6 +642,9 @@ func (s *Service) handleGraphUnknown(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.gateUnknownGraphTargetRead(w, r, rest) {
+		return
+	}
 	if rest == "" || !graphPathLooksLikeItem(rest) {
 		s.writeOData(w, r, []map[string]any{})
 		return
@@ -647,6 +654,9 @@ func (s *Service) handleGraphUnknown(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleGraphUnknownPost(w http.ResponseWriter, r *http.Request) {
 	if !s.requireGraph(w, r) {
+		return
+	}
+	if s.rejectGraphMethodMismatch(w, r) {
 		return
 	}
 	azerrors.WriteGraph(w, http.StatusNotFound, "Request_ResourceNotFound", "Resource not found")

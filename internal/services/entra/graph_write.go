@@ -2,6 +2,7 @@ package entra
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -168,20 +169,41 @@ func (s *Service) handleAddGroupMember(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+var (
+	errAddPasswordMalformed  = errors.New("The request body contains invalid JSON.")
+	errAddPasswordCredential = errors.New("The request body must contain a passwordCredential object with a non-empty displayName.")
+)
+
+func decodeAddPasswordDisplayName(r *http.Request) (string, error) {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	var body struct {
+		PasswordCredential json.RawMessage `json:"passwordCredential"`
+	}
+	if err := dec.Decode(&body); err != nil {
+		return "", errAddPasswordMalformed
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return "", errAddPasswordMalformed
+	}
+	if len(body.PasswordCredential) == 0 || strings.TrimSpace(string(body.PasswordCredential)) == "null" {
+		return "", errAddPasswordCredential
+	}
+	var credential struct {
+		DisplayName *string `json:"displayName"`
+	}
+	if err := json.Unmarshal(body.PasswordCredential, &credential); err != nil {
+		return "", errAddPasswordCredential
+	}
+	if credential.DisplayName == nil || strings.TrimSpace(*credential.DisplayName) == "" {
+		return "", errAddPasswordCredential
+	}
+	return strings.TrimSpace(*credential.DisplayName), nil
+}
+
 func (s *Service) handleAddPassword(w http.ResponseWriter, r *http.Request) {
 	if !s.requireGraph(w, r) {
 		return
-	}
-	var body struct {
-		PasswordCredential struct {
-			DisplayName string `json:"displayName"`
-		} `json:"passwordCredential"`
-		DisplayName string `json:"displayName"`
-	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
-	display := body.DisplayName
-	if display == "" {
-		display = body.PasswordCredential.DisplayName
 	}
 	resourceID, resourceType := s.passwordTarget(r)
 	if resourceID == "" {
@@ -189,6 +211,11 @@ func (s *Service) handleAddPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.requireGraphAppWrite(w, r, resourceID) {
+		return
+	}
+	display, err := decodeAddPasswordDisplayName(r)
+	if err != nil {
+		azerrors.WriteGraph(w, http.StatusBadRequest, "Request_BadRequest", err.Error())
 		return
 	}
 	secret := store.RandomToken(20)
@@ -309,17 +336,20 @@ func (s *Service) handleAddKey(w http.ResponseWriter, r *http.Request) {
 	if !s.requireGraph(w, r) {
 		return
 	}
-	var body struct {
-		KeyCredential map[string]any `json:"keyCredential"`
-		Proof         string         `json:"proof"`
-	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
 	resourceID, resourceType := s.passwordTarget(r)
 	if resourceID == "" {
 		azerrors.WriteGraph(w, http.StatusNotFound, "Request_ResourceNotFound", "application not found")
 		return
 	}
 	if !s.requireGraphAppWrite(w, r, resourceID) {
+		return
+	}
+	var body struct {
+		KeyCredential map[string]any `json:"keyCredential"`
+		Proof         string         `json:"proof"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+		azerrors.WriteGraph(w, http.StatusBadRequest, "Request_BadRequest", "The request body contains invalid JSON.")
 		return
 	}
 	n, err := s.Store.CountKeyCredentials(resourceID)

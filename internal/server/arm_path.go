@@ -13,6 +13,10 @@ func canonicalizeARMPath(path string) string {
 		!strings.Contains(lower, "consumergroups") &&
 		!strings.Contains(lower, "eventhubs") &&
 		!strings.Contains(lower, "microsoft.eventhub") &&
+		!strings.Contains(lower, "microsoft.eventgrid") &&
+		!strings.Contains(lower, "eventsubscriptions") &&
+		!strings.Contains(lower, "topictypes") &&
+		!strings.Contains(lower, "listkeys") &&
 		!strings.Contains(lower, "microsoft.authorization") &&
 		!strings.Contains(lower, "roledefinitions") &&
 		!strings.Contains(lower, "roleassignments")) {
@@ -37,6 +41,18 @@ func canonicalizeARMPath(path string) string {
 			changed = true
 		case pl == "microsoft.eventhub" && p != "Microsoft.EventHub":
 			parts[i] = "Microsoft.EventHub"
+			changed = true
+		case pl == "microsoft.eventgrid" && p != "Microsoft.EventGrid":
+			parts[i] = "Microsoft.EventGrid"
+			changed = true
+		case pl == "eventsubscriptions" && p != "eventSubscriptions":
+			parts[i] = "eventSubscriptions"
+			changed = true
+		case pl == "topictypes" && p != "topicTypes":
+			parts[i] = "topicTypes"
+			changed = true
+		case pl == "listkeys" && p != "listKeys":
+			parts[i] = "listKeys"
 			changed = true
 		case pl == "microsoft.authorization" && p != "Microsoft.Authorization":
 			parts[i] = "Microsoft.Authorization"

@@ -117,16 +117,14 @@ func TestGraphODataPagingAppOwnersAndPrivateKeyJWT(t *testing.T) {
 		t.Fatal(err)
 	}
 	tokenURL := "http://127.0.0.1:4599/" + config.DefaultTenantID + "/oauth2/v2.0/token"
-	assertion, err := authn.EncodeRS256JWT(priv, "kid1", map[string]any{
+	x5t := x5tS256FromDER(pkix)
+	assertion := signTestRS256Assertion(t, priv, "kid1", map[string]string{"x5t#S256": x5t}, map[string]any{
 		"iss": appID,
 		"sub": appID,
 		"aud": tokenURL,
 		"nbf": float64(1),
 		"exp": float64(4102444800),
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	form := url.Values{
 		"grant_type":            {"client_credentials"},
 		"client_id":             {appID},
@@ -139,13 +137,10 @@ func TestGraphODataPagingAppOwnersAndPrivateKeyJWT(t *testing.T) {
 		t.Fatalf("private_key_jwt %d %s", tok.Code, tok.Body.String())
 	}
 
-	badAud, err := authn.EncodeRS256JWT(priv, "kid1", map[string]any{
+	badAud := signTestRS256Assertion(t, priv, "kid1", map[string]string{"x5t#S256": x5t}, map[string]any{
 		"iss": appID, "sub": appID, "aud": "https://example.com/token",
 		"nbf": float64(1), "exp": float64(4102444800),
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	badForm := url.Values{
 		"grant_type":            {"client_credentials"},
 		"client_id":             {appID},

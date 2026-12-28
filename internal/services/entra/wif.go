@@ -13,10 +13,13 @@ import (
 )
 
 func (s *Service) entraIssuer() string {
-	return s.entraIssuerAt(s.base())
+	return s.CanonicalEntraIssuer()
 }
 
 func (s *Service) entraIssuerAt(origin string) string {
+	if strings.TrimSpace(origin) == "" {
+		return s.CanonicalEntraIssuer()
+	}
 	return strings.TrimRight(strings.TrimSpace(origin), "/") + "/" + s.appTenant() + "/v2.0"
 }
 
@@ -68,7 +71,7 @@ func (s *Service) isEntraIssuedAssertion(iss string, r *http.Request) bool {
 		return false
 	}
 	seen := map[string]struct{}{}
-	for _, base := range []string{s.base(), s.origin(r)} {
+	for _, base := range []string{s.base(), s.origin(r), s.EntraIssuerOrigin()} {
 		base = strings.TrimRight(strings.TrimSpace(base), "/")
 		if base == "" {
 			continue
@@ -86,7 +89,7 @@ func (s *Service) isEntraIssuedAssertion(iss string, r *http.Request) bool {
 }
 
 func (s *Service) verifyClientAssertion(w http.ResponseWriter, r *http.Request, clientID, assertion string) (string, bool) {
-	_, claims, err := authn.DecodeJWTUnverified(assertion)
+	header, claims, err := authn.DecodeJWTUnverified(assertion)
 	if err != nil {
 		azerrors.WriteOAuth(w, http.StatusUnauthorized, "invalid_client", "client_assertion is not a JWT")
 		return "", false
@@ -102,7 +105,7 @@ func (s *Service) verifyClientAssertion(w http.ResponseWriter, r *http.Request, 
 	if s.isLabOIDCIssuer(iss) {
 		return s.verifyFederatedAssertion(w, r, clientID, assertion, iss, aud)
 	}
-	return s.verifyPrivateKeyJWT(w, r, clientID, assertion, iss, sub, aud)
+	return s.verifyPrivateKeyJWT(w, r, clientID, assertion, header, iss, sub, aud)
 }
 
 func (s *Service) verifyFederatedAssertion(w http.ResponseWriter, r *http.Request, clientID, assertion, iss, aud string) (string, bool) {
@@ -116,9 +119,14 @@ func (s *Service) verifyFederatedAssertion(w http.ResponseWriter, r *http.Reques
 		azerrors.WriteOAuth(w, http.StatusInternalServerError, "server_error", err.Error())
 		return "", false
 	}
-	claims, err := authn.VerifyRS256JWT(&priv.PublicKey, assertion, s.now())
+	now := s.now()
+	claims, err := authn.VerifyRS256JWT(&priv.PublicKey, assertion, now)
 	if err != nil {
 		azerrors.WriteOAuth(w, http.StatusUnauthorized, "invalid_client", "federated assertion signature is invalid")
+		return "", false
+	}
+	if msg := validateClientAssertionTimes(claims, now); msg != "" {
+		azerrors.WriteOAuth(w, http.StatusUnauthorized, "invalid_client", msg)
 		return "", false
 	}
 	appIDs := s.federatedMatchAppIDs(clientID)
@@ -175,7 +183,7 @@ func (s *Service) assertionAudOK(r *http.Request, aud string) bool {
 	}
 	seen := map[string]struct{}{}
 	tenant := s.pathTenant(r)
-	for _, base := range []string{s.origin(r), s.base()} {
+	for _, base := range []string{s.origin(r), s.base(), s.EntraIssuerOrigin()} {
 		base = strings.TrimRight(strings.TrimSpace(base), "/")
 		if base == "" {
 			continue
@@ -198,7 +206,7 @@ func (s *Service) assertionAudOK(r *http.Request, aud string) bool {
 	return false
 }
 
-func (s *Service) verifyPrivateKeyJWT(w http.ResponseWriter, r *http.Request, clientID, assertion, iss, sub, aud string) (string, bool) {
+func (s *Service) verifyPrivateKeyJWT(w http.ResponseWriter, r *http.Request, clientID, assertion string, header map[string]any, iss, sub, aud string) (string, bool) {
 	if clientID == "" {
 		clientID = iss
 	}
@@ -219,27 +227,52 @@ func (s *Service) verifyPrivateKeyJWT(w http.ResponseWriter, r *http.Request, cl
 		azerrors.WriteOAuth(w, http.StatusUnauthorized, "invalid_client", "application not found for certificate assertion")
 		return "", false
 	}
-	pems, err := s.Store.ListKeyPEMs(objID)
+	x5tRaw, hasX5t := header["x5t#S256"]
+	x5tValue, x5tString := x5tRaw.(string)
+	if !hasX5t || !x5tString || strings.TrimSpace(x5tValue) == "" {
+		azerrors.WriteOAuth(w, http.StatusUnauthorized, "invalid_client", "client_assertion x5t#S256 header is required")
+		return "", false
+	}
+	x5tDigest, validX5t := decodeX5tS256(x5tValue)
+	if !validX5t {
+		azerrors.WriteOAuth(w, http.StatusUnauthorized, "invalid_client", "client_assertion x5t#S256 header is invalid")
+		return "", false
+	}
+	pems, err := s.clientAssertionKeyPEMs(objID, appID, clientID)
 	if err != nil {
 		azerrors.WriteOAuth(w, http.StatusInternalServerError, "server_error", err.Error())
 		return "", false
 	}
-	if len(pems) == 0 {
-		sp, spOK, _ := s.Store.GetServicePrincipal(clientID)
-		if spOK {
-			pems, _ = s.Store.ListKeyPEMs(sp.ID)
-		}
-	}
+	now := s.now()
+	thumbprintMatched := false
 	for _, pemBytes := range pems {
-		pub, perr := parseRSAPublicPEM([]byte(pemBytes))
-		if perr != nil {
+		pub, thumbprints, parsed := parseRegisteredKeyCredential([]byte(pemBytes))
+		if !parsed {
 			continue
 		}
-		if _, err := authn.VerifyRS256JWT(pub, assertion, s.now()); err == nil {
-			return appID, true
+		if _, ok := thumbprints[string(x5tDigest)]; !ok {
+			continue
 		}
+		thumbprintMatched = true
+		verifiedClaims, verr := authn.VerifyRS256JWT(pub, assertion, now)
+		if verr != nil {
+			continue
+		}
+		if msg := validateClientAssertionTimes(verifiedClaims, now); msg != "" {
+			azerrors.WriteOAuth(w, http.StatusUnauthorized, "invalid_client", msg)
+			return "", false
+		}
+		if !s.consumePrivateKeyAssertion(clientID, assertion, verifiedClaims, now) {
+			azerrors.WriteOAuth(w, http.StatusUnauthorized, "invalid_client", "client_assertion has already been used")
+			return "", false
+		}
+		return appID, true
 	}
-	azerrors.WriteOAuth(w, http.StatusUnauthorized, "invalid_client", "client_assertion was not signed by a registered key credential")
+	if thumbprintMatched {
+		azerrors.WriteOAuth(w, http.StatusUnauthorized, "invalid_client", "client_assertion was not signed by a registered key credential")
+	} else {
+		azerrors.WriteOAuth(w, http.StatusUnauthorized, "invalid_client", "client_assertion x5t#S256 does not match a registered key credential")
+	}
 	return "", false
 }
 

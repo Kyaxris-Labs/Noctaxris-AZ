@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"net/http"
 	"net/url"
@@ -14,26 +13,9 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 )
 
-func signPS256Assertion(t *testing.T, key *rsa.PrivateKey, claims map[string]any) string {
+func signPS256Assertion(t *testing.T, key *rsa.PrivateKey, extraHeaders map[string]string, claims map[string]any) string {
 	t.Helper()
-	payload, err := json.Marshal(claims)
-	if err != nil {
-		t.Fatal(err)
-	}
-	jwk := jose.JSONWebKey{Key: key, KeyID: "kid1", Algorithm: string(jose.PS256), Use: "sig"}
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: &jwk}, (&jose.SignerOptions{}).WithType("JWT"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	obj, err := signer.Sign(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tok, err := obj.CompactSerialize()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return tok
+	return signTestAssertion(t, key, jose.PS256, "kid1", extraHeaders, claims)
 }
 
 func TestPrivateKeyJWTAcceptsPS256ClientAssertion(t *testing.T) {
@@ -55,7 +37,7 @@ func TestPrivateKeyJWTAcceptsPS256ClientAssertion(t *testing.T) {
 		t.Fatal(err)
 	}
 	tokenURL := "http://127.0.0.1:4599/" + config.DefaultTenantID + "/oauth2/v2.0/token"
-	assertion := signPS256Assertion(t, key, map[string]any{
+	assertion := signPS256Assertion(t, key, map[string]string{"x5t#S256": spkiX5tS256(t, &key.PublicKey)}, map[string]any{
 		"iss": appID,
 		"sub": appID,
 		"aud": tokenURL,
@@ -79,7 +61,7 @@ func TestPrivateKeyJWTAcceptsPS256ClientAssertion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrong := signPS256Assertion(t, other, map[string]any{
+	wrong := signPS256Assertion(t, other, map[string]string{"x5t#S256": spkiX5tS256(t, &other.PublicKey)}, map[string]any{
 		"iss": appID, "sub": appID, "aud": tokenURL, "nbf": float64(1), "exp": float64(4102444800),
 	})
 	badForm := url.Values{

@@ -10,17 +10,20 @@ import (
 	"errors"
 	"net"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-const maxPublishedIPs = 16
+const (
+	maxPublishedIPs = 16
+	maxPublishedDNS = 32
+)
 
-// PublishedCerts is the TLS-auto leaf. It always names loopback. After a
-// request arrives with an IP Host, later handshakes also name that IP.
-// DNS names from the Host are ignored so the lab CA is not used to sign
-// arbitrary hostnames.
+// PublishedCerts is the TLS-auto leaf. It always names loopback. Request Host
+// values and TLS SNI names seen by the listener are added to the next leaf so
+// dynamic challenge hostnames and IPs validate without a pre-seeded SAN list.
 type PublishedCerts struct {
 	mu       sync.Mutex
 	ca       *x509.Certificate
@@ -28,6 +31,7 @@ type PublishedCerts struct {
 	srvKey   *ecdsa.PrivateKey
 	notAfter time.Time
 	seen     map[string]net.IP
+	dnsNames map[string]struct{}
 	current  *tls.Certificate
 }
 
@@ -58,6 +62,7 @@ func OpenPublishedCerts(p Paths) (*PublishedCerts, error) {
 	}
 	notAfter := time.Now().UTC().Add(365 * 24 * time.Hour)
 	seen := map[string]net.IP{}
+	dnsNames := map[string]struct{}{}
 	if parsed, err := x509.ParseCertificate(leaf.Certificate[0]); err == nil {
 		notAfter = parsed.NotAfter
 		for _, ip := range parsed.IPAddresses {
@@ -66,6 +71,12 @@ func OpenPublishedCerts(p Paths) (*PublishedCerts, error) {
 			}
 			seen[ip.String()] = ip
 		}
+		for _, name := range parsed.DNSNames {
+			name = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+			if name != "" {
+				dnsNames[name] = struct{}{}
+			}
+		}
 	}
 	return &PublishedCerts{
 		ca:       ca,
@@ -73,38 +84,62 @@ func OpenPublishedCerts(p Paths) (*PublishedCerts, error) {
 		srvKey:   srvKey,
 		notAfter: notAfter,
 		seen:     seen,
+		dnsNames: dnsNames,
 		current:  &leaf,
 	}, nil
 }
 
-// Note records an IP from a request Host (host or host:port).
+// Note records an IP or DNS name from a request Host (host or host:port).
 func (p *PublishedCerts) Note(hostport string) {
 	if p == nil {
 		return
 	}
-	ip := hostIP(hostport)
-	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+	if ip := hostIP(hostport); ip != nil {
+		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+			return
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		key := ip.String()
+		if _, ok := p.seen[key]; ok {
+			return
+		}
+		if len(p.seen) >= maxPublishedIPs {
+			return
+		}
+		p.seen[key] = ip
+		if err := p.rebuildLocked(); err != nil {
+			delete(p.seen, key)
+		}
 		return
 	}
-	key := ip.String()
+	name := hostDNSName(hostport)
+	if name == "" || name == "localhost" {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, ok := p.seen[key]; ok {
+	if _, ok := p.dnsNames[name]; ok {
 		return
 	}
-	if len(p.seen) >= maxPublishedIPs {
+	if len(p.dnsNames) >= maxPublishedDNS {
 		return
 	}
-	p.seen[key] = ip
+	p.dnsNames[name] = struct{}{}
 	if err := p.rebuildLocked(); err != nil {
-		delete(p.seen, key)
+		delete(p.dnsNames, name)
 	}
 }
 
-// GetCertificate returns the current leaf.
-func (p *PublishedCerts) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+// GetCertificate returns the current leaf, adding the TLS SNI name when it is
+// valid and not yet present so first HTTPS connections to a dynamic hostname
+// validate without a prior insecure request.
+func (p *PublishedCerts) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if p == nil {
 		return nil, errors.New("no certificate")
+	}
+	if hello != nil && strings.TrimSpace(hello.ServerName) != "" {
+		p.Note(hello.ServerName)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -124,6 +159,17 @@ func (p *PublishedCerts) rebuildLocked() error {
 	for _, ip := range p.seen {
 		ips = append(ips, ip)
 	}
+	dnsSet := map[string]struct{}{"localhost": {}}
+	for name := range p.dnsNames {
+		if name != "" {
+			dnsSet[name] = struct{}{}
+		}
+	}
+	dns := make([]string, 0, len(dnsSet))
+	for name := range dnsSet {
+		dns = append(dns, name)
+	}
+	sort.Strings(dns)
 	tpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: "localhost"},
@@ -131,7 +177,7 @@ func (p *PublishedCerts) rebuildLocked() error {
 		NotAfter:     p.notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost"},
+		DNSNames:     dns,
 		IPAddresses:  ips,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, p.ca, &p.srvKey.PublicKey, p.caKey)
@@ -157,6 +203,45 @@ func hostIP(hostport string) net.IP {
 	}
 	host = strings.Trim(host, "[]")
 	return net.ParseIP(host)
+}
+
+func hostDNSName(hostport string) string {
+	host := strings.TrimSpace(hostport)
+	if host == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = strings.Trim(host, "[]")
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if net.ParseIP(host) != nil || !validPublishedDNSName(host) {
+		return ""
+	}
+	return host
+}
+
+func validPublishedDNSName(name string) bool {
+	if len(name) == 0 || len(name) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+				continue
+			}
+			return false
+		}
+	}
+	return true
 }
 
 func readCert(path string) (*x509.Certificate, error) {
