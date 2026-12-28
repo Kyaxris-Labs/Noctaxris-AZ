@@ -12,10 +12,9 @@ import (
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/services/subscriptions"
 )
 
-// A caller without subscription-scope read sees only the resource groups it can
-// read, matching Azure. A scoped Reader sees that one group; a principal with no
-// grant gets an empty list rather than 403.
-func TestListResourceGroupsFiltersByReadGrant(t *testing.T) {
+// Listing resource groups requires subscription-scope read authorization.
+// A scoped Reader of one group cannot list the subscription collection.
+func TestListResourceGroupsRequiresSubscriptionReadAndExistence(t *testing.T) {
 	st := openStore(t)
 	sub := config.DefaultSubscriptionID
 	for _, name := range []string{"rg-visible", "rg-hidden"} {
@@ -23,12 +22,22 @@ func TestListResourceGroupsFiltersByReadGrant(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const readerID = "sp-scoped-reader"
+	const scopedReaderID = "sp-scoped-reader"
+	const subscriptionReaderID = "sp-sub-reader"
 	if err := st.UpsertRoleAssignment(authz.Assignment{
 		ID:               "ra-visible",
 		Scope:            "/subscriptions/" + sub + "/resourceGroups/rg-visible",
 		RoleDefinitionID: authz.RoleReader,
-		PrincipalID:      readerID,
+		PrincipalID:      scopedReaderID,
+		PrincipalType:    "ServicePrincipal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertRoleAssignment(authz.Assignment{
+		ID:               "ra-sub-reader",
+		Scope:            "/subscriptions/" + sub,
+		RoleDefinitionID: authz.RoleReader,
+		PrincipalID:      subscriptionReaderID,
 		PrincipalType:    "ServicePrincipal",
 	}); err != nil {
 		t.Fatal(err)
@@ -44,39 +53,46 @@ func TestListResourceGroupsFiltersByReadGrant(t *testing.T) {
 	mux := http.NewServeMux()
 	svc.Mount(mux)
 
-	listNames := func(id string) []string {
+	call := func(p authn.Principal, subID string) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, "/subscriptions/"+sub+"/resourceGroups?api-version=2022-12-01", nil)
-		req = req.WithContext(authn.WithPrincipal(req.Context(), authn.Principal{
-			ID: id, Audiences: []string{authn.AudienceARM},
-		}))
+		req := httptest.NewRequest(http.MethodGet, "/subscriptions/"+subID+"/resourceGroups?api-version=2022-12-01", nil)
+		req = req.WithContext(authn.WithPrincipal(req.Context(), p))
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("list status=%d body=%s", rec.Code, rec.Body.String())
-		}
-		var body struct {
-			Value []struct {
-				Name string `json:"name"`
-			} `json:"value"`
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-			t.Fatal(err)
-		}
-		names := make([]string, 0, len(body.Value))
-		for _, rg := range body.Value {
-			names = append(names, rg.Name)
-		}
-		return names
+		return rec
+	}
+	reader := func(id string) authn.Principal {
+		return authn.Principal{ID: id, Audiences: []string{authn.AudienceARM}}
+	}
+	root := authn.Principal{ID: "root", IsRoot: true, Audiences: []string{authn.AudienceARM}}
+
+	if rec := call(reader(scopedReaderID), sub); rec.Code != http.StatusForbidden {
+		t.Fatalf("scoped reader list status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := call(reader("sp-no-access"), sub); rec.Code != http.StatusForbidden {
+		t.Fatalf("no grant list status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	nonexistent := "99999999-9999-9999-9999-999999999999"
+	if rec := call(reader(subscriptionReaderID), nonexistent); rec.Code != http.StatusForbidden {
+		t.Fatalf("nonexistent unauthorized list status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := call(root, nonexistent); rec.Code != http.StatusNotFound {
+		t.Fatalf("root nonexistent list status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	scoped := listNames(readerID)
-	if len(scoped) != 1 || scoped[0] != "rg-visible" {
-		t.Fatalf("scoped reader saw %v, want [rg-visible]", scoped)
+	rec := call(reader(subscriptionReaderID), sub)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("subscription reader list status=%d body=%s", rec.Code, rec.Body.String())
 	}
-
-	none := listNames("sp-no-access")
-	if len(none) != 0 {
-		t.Fatalf("principal without a grant saw %v, want empty", none)
+	var body struct {
+		Value []struct {
+			Name string `json:"name"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Value) != 2 {
+		t.Fatalf("subscription reader saw %#v, want 2 groups", body.Value)
 	}
 }

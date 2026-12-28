@@ -29,7 +29,7 @@ func TestRoleAssignmentAtBlobContainerScope(t *testing.T) {
 	account := "/subscriptions/" + sub + "/resourceGroups/rg-lab/providers/Microsoft.Storage/storageAccounts/acctlab"
 	containerScope := account + "/blobServices/default/containers/receipts"
 	otherScope := account + "/blobServices/default/containers/archive"
-	name := "ra-container-1"
+	name := testRoleAssignmentName(5)
 	path := containerScope + "/providers/Microsoft.Authorization/roleAssignments/" + name + "?api-version=2022-04-01"
 	body := `{"properties":{"roleDefinitionId":"` + authz.RoleStorageBlobDataContributor + `","principalId":"sp-container-writer","principalType":"ServicePrincipal"}}`
 

@@ -70,7 +70,7 @@ func TestKeyVaultNameConflictAndAmbiguousLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	okGet := httptest.NewRequest(http.MethodGet, "/keyvault/kvone/secrets/s1", nil)
+	okGet := httptest.NewRequest(http.MethodGet, "/keyvault/kvone/secrets/s1?api-version=7.4", nil)
 	okGet.Header.Set("Authorization", "Bearer "+tok)
 	okRec := httptest.NewRecorder()
 	mux.ServeHTTP(okRec, okGet)
@@ -83,7 +83,7 @@ func TestKeyVaultNameConflictAndAmbiguousLookup(t *testing.T) {
 	if _, ok, err := st.LookupKeyVaultScope("kvone"); err != nil || ok {
 		t.Fatalf("ambiguous vault ok=%v err=%v", ok, err)
 	}
-	denied := httptest.NewRequest(http.MethodGet, "/keyvault/kvone/secrets/s1", nil)
+	denied := httptest.NewRequest(http.MethodGet, "/keyvault/kvone/secrets/s1?api-version=7.4", nil)
 	denied.Header.Set("Authorization", "Bearer "+tok)
 	deniedRec := httptest.NewRecorder()
 	mux.ServeHTTP(deniedRec, denied)

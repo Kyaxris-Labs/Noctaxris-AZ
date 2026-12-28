@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/config"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authn"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authz"
 
@@ -130,12 +131,14 @@ func (s *Store) SeedStandaloneSubscription(req StandaloneSeedRequest, mint func(
 	}
 
 	upn := standaloneUserPrincipalName(userID)
-	display := "standalone-" + name
+	organization := config.OrganizationName()
+	userDisplay := organization + " Administrator"
+	subscriptionDisplay := organization + " Sandbox"
 	if err := s.InsertDirectoryUser(DirectoryUser{
 		ID:                userID,
 		TenantID:          tenantID,
 		UserPrincipalName: upn,
-		DisplayName:       display,
+		DisplayName:       userDisplay,
 		Mail:              upn,
 		CreatedAt:         time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
@@ -155,7 +158,7 @@ func (s *Store) SeedStandaloneSubscription(req StandaloneSeedRequest, mint func(
 		s.deleteStandaloneUser(userID)
 		return StandaloneSubscription{}, fmt.Errorf("seed standalone subscription: %w", err)
 	}
-	if err := s.PutSubscription(subID, display, "Enabled", tenantID); err != nil {
+	if err := s.PutSubscription(subID, subscriptionDisplay, "Enabled", tenantID); err != nil {
 		s.deleteStandaloneUser(userID)
 		return StandaloneSubscription{}, fmt.Errorf("seed standalone subscription: %w", err)
 	}

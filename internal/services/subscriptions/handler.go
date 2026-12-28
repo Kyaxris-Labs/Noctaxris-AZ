@@ -178,6 +178,48 @@ func (s *Service) subscriptionVisible(w http.ResponseWriter, p authn.Principal, 
 
 var errNilAuthorizer = errors.New("nil authorizer")
 
+// requireSubscriptionAccess authenticates and authorizes an action at a
+// subscription scope, using the configured authenticator when present.
+func (s *Service) requireSubscriptionAccess(w http.ResponseWriter, r *http.Request, action, subID string) (authn.Principal, bool) {
+	scope := "/subscriptions/" + subID
+	if s.Auth != nil {
+		return azauth.RequireARMBearer(w, r, s.Auth, s.Authz, action, scope)
+	}
+	return s.require(w, r, action, scope)
+}
+
+func (s *Service) requireSubscriptionExists(w http.ResponseWriter, subID string) bool {
+	if _, _, _, found, err := s.Store.GetSubscription(subID); err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return false
+	} else if !found {
+		azerrors.NotFound(w, "Subscription not found")
+		return false
+	}
+	return true
+}
+
+// authorizeAt authenticates and authorizes an action at an arbitrary ARM scope.
+func (s *Service) authorizeAt(w http.ResponseWriter, r *http.Request, action, scope string) (authn.Principal, bool) {
+	if s.Auth != nil {
+		return azauth.RequireARMBearer(w, r, s.Auth, s.Authz, action, scope)
+	}
+	return s.require(w, r, action, scope)
+}
+
+// requireExistingSubscription authorizes the caller at subscription scope and
+// then returns 404 when the subscription row does not exist.
+func (s *Service) requireExistingSubscription(w http.ResponseWriter, r *http.Request, action, subID string) (authn.Principal, bool) {
+	p, ok := s.requireSubscriptionAccess(w, r, action, subID)
+	if !ok {
+		return authn.Principal{}, false
+	}
+	if !s.requireSubscriptionExists(w, subID) {
+		return authn.Principal{}, false
+	}
+	return p, true
+}
+
 func (s *Service) getSubscription(w http.ResponseWriter, r *http.Request) {
 	if !requireAPIVersion(w, r) {
 		return
@@ -217,7 +259,10 @@ func (s *Service) getResourceGroup(w http.ResponseWriter, r *http.Request) {
 	subID := r.PathValue("subscriptionId")
 	name := r.PathValue("resourceGroupName")
 	scope := "/subscriptions/" + subID + "/resourceGroups/" + name
-	if _, ok := s.require(w, r, "Microsoft.Resources/subscriptions/resourceGroups/read", scope); !ok {
+	if _, ok := s.authorizeAt(w, r, "Microsoft.Resources/subscriptions/resourceGroups/read", scope); !ok {
+		return
+	}
+	if !s.requireSubscriptionExists(w, subID) {
 		return
 	}
 	location, ok, err := s.Store.GetResourceGroup(subID, name)
@@ -239,8 +284,11 @@ func (s *Service) putResourceGroup(w http.ResponseWriter, r *http.Request) {
 	subID := r.PathValue("subscriptionId")
 	name := r.PathValue("resourceGroupName")
 	scope := "/subscriptions/" + subID + "/resourceGroups/" + name
-	p, ok := s.require(w, r, "Microsoft.Resources/subscriptions/resourceGroups/write", scope)
+	p, ok := s.authorizeAt(w, r, "Microsoft.Resources/subscriptions/resourceGroups/write", scope)
 	if !ok {
+		return
+	}
+	if !s.requireSubscriptionExists(w, subID) {
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -284,7 +332,10 @@ func (s *Service) deleteResourceGroup(w http.ResponseWriter, r *http.Request) {
 	subID := r.PathValue("subscriptionId")
 	name := r.PathValue("resourceGroupName")
 	scope := "/subscriptions/" + subID + "/resourceGroups/" + name
-	if _, ok := s.require(w, r, "Microsoft.Resources/subscriptions/resourceGroups/delete", scope); !ok {
+	if _, ok := s.authorizeAt(w, r, "Microsoft.Resources/subscriptions/resourceGroups/delete", scope); !ok {
+		return
+	}
+	if !s.requireSubscriptionExists(w, subID) {
 		return
 	}
 	found, err := s.Store.DeleteResourceGroup(subID, name)
@@ -304,13 +355,8 @@ func (s *Service) listResourceGroups(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	subID := r.PathValue("subscriptionId")
-	p, ok := s.principal(r.Context())
-	if !ok {
-		azerrors.Unauthenticated(w, "")
-		return
-	}
-	if !p.AllowsARM() {
-		azerrors.InvalidAuthenticationTokenAudience(w, "")
+	const rgReadAction = "Microsoft.Resources/subscriptions/resourceGroups/read"
+	if _, ok := s.requireExistingSubscription(w, r, rgReadAction, subID); !ok {
 		return
 	}
 	list, err := s.Store.ListResourceGroups(subID)
@@ -318,21 +364,8 @@ func (s *Service) listResourceGroups(w http.ResponseWriter, r *http.Request) {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return
 	}
-	// Azure returns only the resource groups the caller can read. A
-	// subscription-scope read grant surfaces every group (scopeChain walks up
-	// from each group to the subscription); a group-scoped Reader surfaces just
-	// that group. No read grant anywhere yields an empty list, not 403.
-	const rgReadAction = "Microsoft.Resources/subscriptions/resourceGroups/read"
 	value := make([]map[string]any, 0, len(list))
 	for _, rg := range list {
-		allowed, err := s.Authz.Evaluate(p.ID, p.IsRoot, rgReadAction, "/subscriptions/"+subID+"/resourceGroups/"+rg.Name)
-		if err != nil {
-			azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
-			return
-		}
-		if !allowed {
-			continue
-		}
 		value = append(value, resourceGroupJSON(subID, rg.Name, rg.Location))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"value": value})
@@ -343,8 +376,7 @@ func (s *Service) listResources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	subID := r.PathValue("subscriptionId")
-	scope := "/subscriptions/" + subID
-	if _, ok := s.require(w, r, "Microsoft.Resources/resources/read", scope); !ok {
+	if _, ok := s.requireExistingSubscription(w, r, "Microsoft.Resources/resources/read", subID); !ok {
 		return
 	}
 	resources, err := s.Store.ListSubscriptionResources(subID)
@@ -387,8 +419,7 @@ func (s *Service) listProviders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	subID := r.PathValue("subscriptionId")
-	scope := "/subscriptions/" + subID
-	if _, ok := s.require(w, r, "Microsoft.Resources/providers/read", scope); !ok {
+	if _, ok := s.requireExistingSubscription(w, r, "Microsoft.Resources/providers/read", subID); !ok {
 		return
 	}
 	providers := make([]map[string]any, 0, len(builtinProviderNamespaces))

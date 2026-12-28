@@ -106,7 +106,7 @@ func (h *Handler) listKeys(w http.ResponseWriter, r *http.Request) {
 	if !h.requireBearerARM(w, r, "Microsoft.Storage/storageAccounts/listKeys/action", storageAccountScope(sub, rg, name)) {
 		return
 	}
-	key, ok, err := h.Store.GetStorageAccountKeyIn(sub, rg, name)
+	key1, key2, ok, err := h.Store.GetStorageAccountKeysIn(sub, rg, name)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
@@ -117,8 +117,8 @@ func (h *Handler) listKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"keys": []map[string]string{
-			{"keyName": "key1", "value": key, "permissions": "FULL"},
-			{"keyName": "key2", "value": key, "permissions": "FULL"},
+			{"keyName": "key1", "value": key1, "permissions": "FULL"},
+			{"keyName": "key2", "value": key2, "permissions": "FULL"},
 		},
 	})
 }
@@ -161,14 +161,18 @@ func (h *Handler) listContainers(w http.ResponseWriter, r *http.Request) {
 	if !h.authorizeDataPlane(w, r, account) {
 		return
 	}
-	names, err := h.Store.ListContainers(account)
+	records, err := h.Store.ListContainerRecords(account)
 	if err != nil {
 		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
+	names := make([]string, 0, len(records))
+	for _, rec := range records {
+		names = append(names, rec.Name)
+	}
 	if wantsAzureListXML(r) {
 		prefix := r.URL.Query().Get("prefix")
-		writeContainerEnumerationXML(w, serviceEndpoint(r), account, prefix, names)
+		writeContainerEnumerationXML(w, serviceEndpoint(r, account, "blob"), account, prefix, records)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"containers": names})
@@ -184,8 +188,9 @@ func (h *Handler) putContainer(w http.ResponseWriter, r *http.Request) {
 		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
+	rec, _, _ := h.Store.GetContainerRecord(account, container)
 	w.Header().Set("ETag", storageETagForString(account, container))
-	w.Header().Set("Last-Modified", storageTimeNow())
+	w.Header().Set("Last-Modified", storageHTTPTime(rec.UpdatedAt))
 	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusCreated)
 }
@@ -211,9 +216,12 @@ func (h *Handler) listBlobs(w http.ResponseWriter, r *http.Request) {
 		storageError(w, r, http.StatusNotFound, "ContainerNotFound", "The specified container does not exist.")
 		return
 	}
-	if standard && restype == "container" && comp != "list" {
+	containerProps := restype == "container" && comp != "list" &&
+		(standard || comp == "" || comp == "properties" || comp == "metadata")
+	if containerProps {
+		rec, _, _ := h.Store.GetContainerRecord(account, container)
 		w.Header().Set("ETag", storageETagForString(account, container))
-		w.Header().Set("Last-Modified", storageTimeNow())
+		w.Header().Set("Last-Modified", storageHTTPTime(rec.UpdatedAt))
 		w.Header().Set("x-ms-lease-status", "unlocked")
 		w.Header().Set("x-ms-lease-state", "available")
 		w.Header().Set("Content-Length", "0")
@@ -228,7 +236,7 @@ func (h *Handler) listBlobs(w http.ResponseWriter, r *http.Request) {
 	if xmlList {
 		prefix := q.Get("prefix")
 		maxResults, _ := strconv.Atoi(strings.TrimSpace(q.Get("maxresults")))
-		writeBlobEnumerationXMLRecords(w, serviceEndpoint(r), container, prefix, maxResults, records)
+		writeBlobEnumerationXMLRecords(w, serviceEndpoint(r, account, "blob"), container, prefix, maxResults, records)
 		return
 	}
 	names := make([]string, 0, len(records))
@@ -258,6 +266,55 @@ func (h *Handler) putBlob(w http.ResponseWriter, r *http.Request) {
 	if !h.authorizeDataPlane(w, r, account) {
 		return
 	}
+	comp := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("comp")))
+	if comp == "metadata" {
+		metadata := metadataFromRequestHeaders(r.Header)
+		encoded, _ := json.Marshal(metadata)
+		ok, err := h.Store.PutBlobMetadata(account, container, blob, string(encoded))
+		if err != nil {
+			storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+			return
+		}
+		if !ok {
+			storageError(w, r, http.StatusNotFound, "BlobNotFound", "The specified blob does not exist.")
+			return
+		}
+		rec, _, _ := h.Store.GetBlobRecord(account, container, blob)
+		w.Header().Set("ETag", storageETagFor(rec.Content))
+		w.Header().Set("Last-Modified", storageHTTPTime(rec.UpdatedAt))
+		w.Header().Set("x-ms-request-server-encrypted", "true")
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if comp == "tags" {
+		body, err := readBoundedBody(r, 1<<20)
+		if err != nil {
+			storageError(w, r, http.StatusBadRequest, "InvalidInput", err.Error())
+			return
+		}
+		tags, err := decodeBlobTags(body)
+		if err != nil {
+			storageError(w, r, http.StatusBadRequest, "InvalidXmlDocument", "The specified XML is not syntactically valid.")
+			return
+		}
+		encoded, _ := json.Marshal(tags)
+		ok, err := h.Store.PutBlobTags(account, container, blob, string(encoded))
+		if err != nil {
+			storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+			return
+		}
+		if !ok {
+			storageError(w, r, http.StatusNotFound, "BlobNotFound", "The specified blob does not exist.")
+			return
+		}
+		rec, _, _ := h.Store.GetBlobRecord(account, container, blob)
+		w.Header().Set("ETag", storageETagFor(rec.Content))
+		w.Header().Set("Last-Modified", storageHTTPTime(rec.UpdatedAt))
+		w.Header().Set("x-ms-request-server-encrypted", "true")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	body, err := readBoundedBody(r, 256<<20)
 	if err != nil {
 		storageError(w, r, http.StatusBadRequest, "InvalidInput", err.Error())
@@ -271,9 +328,11 @@ func (h *Handler) putBlob(w http.ResponseWriter, r *http.Request) {
 		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
+	rec, _, _ := h.Store.GetBlobRecord(account, container, blob)
 	w.Header().Set("ETag", storageETagFor(body))
-	w.Header().Set("Last-Modified", storageTimeNow())
-	w.Header().Set("x-ms-request-server-encrypted", "false")
+	w.Header().Set("Last-Modified", storageHTTPTime(rec.UpdatedAt))
+	w.Header().Set("x-ms-request-server-encrypted", "true")
+	w.Header().Set("x-ms-server-encrypted", "true")
 	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusCreated)
 }
@@ -285,7 +344,7 @@ func (h *Handler) getBlob(w http.ResponseWriter, r *http.Request) {
 	if !h.authorizeDataPlane(w, r, account) {
 		return
 	}
-	content, ct, ok, err := h.Store.GetBlob(account, container, blob)
+	rec, ok, err := h.Store.GetBlobRecord(account, container, blob)
 	if err != nil {
 		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
@@ -298,18 +357,37 @@ func (h *Handler) getBlob(w http.ResponseWriter, r *http.Request) {
 		storageError(w, r, http.StatusNotFound, "BlobNotFound", "The specified blob does not exist.")
 		return
 	}
+	etag := storageETagFor(rec.Content)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Last-Modified", storageHTTPTime(rec.UpdatedAt))
+	w.Header().Set("x-ms-creation-time", storageHTTPTime(rec.CreatedAt))
+	w.Header().Set("x-ms-server-encrypted", "true")
+	w.Header().Set("x-ms-lease-status", "unlocked")
+	w.Header().Set("x-ms-lease-state", "available")
+	applyBlobMetadataHeaders(w.Header(), rec.MetadataJSON)
+
+	comp := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("comp")))
+	if comp == "metadata" {
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if comp == "tags" {
+		body := encodeBlobTagsXML(blobTagsMap(rec.TagsJSON))
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(body)
+		}
+		return
+	}
+	content, ct := rec.Content, rec.ContentType
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	etag := storageETagFor(content)
-	lastModified := storageTimeNow()
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Last-Modified", lastModified)
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("x-ms-blob-type", "BlockBlob")
-	w.Header().Set("x-ms-server-encrypted", "false")
-	w.Header().Set("x-ms-lease-status", "unlocked")
-	w.Header().Set("x-ms-lease-state", "available")
 	w.Header().Set("Accept-Ranges", "bytes")
 
 	total := int64(len(content))
@@ -366,13 +444,17 @@ func (h *Handler) listQueues(w http.ResponseWriter, r *http.Request) {
 	if !h.authorizeDataPlane(w, r, account) {
 		return
 	}
-	names, err := h.Store.ListQueues(account)
+	records, err := h.Store.ListQueueRecords(account)
 	if err != nil {
 		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
+	names := make([]string, 0, len(records))
+	for _, rec := range records {
+		names = append(names, rec.Name)
+	}
 	if wantsAzureListXML(r) || standardStorageClient(r) {
-		writeQueueEnumerationXML(w, serviceEndpoint(r), r.URL.Query().Get("prefix"), names)
+		writeQueueEnumerationXML(w, serviceEndpoint(r, account, "queue"), account, r.URL.Query().Get("prefix"), records)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"queues": names})
@@ -388,8 +470,9 @@ func (h *Handler) putQueue(w http.ResponseWriter, r *http.Request) {
 		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
+	rec, _, _ := h.Store.GetQueueRecord(account, queue)
 	w.Header().Set("ETag", storageETagForString(account, "queue", queue))
-	w.Header().Set("Last-Modified", storageTimeNow())
+	w.Header().Set("Last-Modified", storageHTTPTime(rec.UpdatedAt))
 	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusCreated)
 }
@@ -454,10 +537,11 @@ func (h *Handler) getQueueMessage(w http.ResponseWriter, r *http.Request) {
 			storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 			return
 		}
+		rec, _, _ := h.Store.GetQueueRecord(account, queue)
 		w.Header().Set("x-ms-approximate-messages-count", strconv.Itoa(count))
 		w.Header().Set("x-ms-queue-name", queue)
 		w.Header().Set("ETag", storageETagForString(account, "queue", queue))
-		w.Header().Set("Last-Modified", storageTimeNow())
+		w.Header().Set("Last-Modified", storageHTTPTime(rec.UpdatedAt))
 		if standard {
 			w.Header().Set("Content-Length", "0")
 			w.WriteHeader(http.StatusOK)
@@ -564,7 +648,7 @@ func (h *Handler) authorizeDataPlane(w http.ResponseWriter, r *http.Request, acc
 		return h.authorizeSAS(w, r, account)
 	}
 	if acct, sig, ok := authn.ParseSharedKeyAuthorization(r.Header.Get("Authorization")); ok {
-		key, found, err := h.Store.GetStorageAccountKey(account)
+		key1, key2, found, err := h.Store.GetStorageAccountKeys(account)
 		if err != nil {
 			storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 			return false
@@ -573,8 +657,16 @@ func (h *Handler) authorizeDataPlane(w http.ResponseWriter, r *http.Request, acc
 			storageError(w, r, http.StatusNotFound, "AccountNotFound", "storage account not found")
 			return false
 		}
+		verifyAny := func(stringToSign string) bool {
+			for _, key := range []string{key1, key2} {
+				if key != "" && authn.VerifyStorageSharedKey(key, stringToSign, sig) {
+					return true
+				}
+			}
+			return false
+		}
 		if acct == account {
-			if !authn.VerifyStorageSharedKey(key, authn.StorageStringToSign(r), sig) {
+			if !verifyAny(authn.StorageStringToSign(r)) {
 				storageError(w, r, http.StatusForbidden, "AuthenticationFailed", "SharedKey signature invalid")
 				return false
 			}
@@ -587,7 +679,7 @@ func (h *Handler) authorizeDataPlane(w http.ResponseWriter, r *http.Request, acc
 			service = parts[0]
 		}
 		if service != "" && acct == service+"/"+account &&
-			authn.VerifyStorageSharedKey(key, authn.StorageStringToSignWithAccount(r, acct), sig) {
+			verifyAny(authn.StorageStringToSignWithAccount(r, acct)) {
 			return true
 		}
 		storageError(w, r, http.StatusForbidden, "AuthenticationFailed", "account name mismatch")
@@ -715,7 +807,7 @@ func (h *Handler) authorizeSAS(w http.ResponseWriter, r *http.Request, account s
 		storageError(w, r, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
 		return false
 	}
-	key, found, err := h.Store.GetStorageAccountKey(account)
+	key1, key2, found, err := h.Store.GetStorageAccountKeys(account)
 	if err != nil {
 		storageError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		return false
@@ -728,11 +820,25 @@ func (h *Handler) authorizeSAS(w http.ResponseWriter, r *http.Request, account s
 	if h.Auth != nil && h.Auth.Now != nil {
 		now = h.Auth.Now()
 	}
-	if !authn.VerifyStorageSAS(key, r, now) {
-		storageError(w, r, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
+	outcome := authn.StorageSASAuthenticationFailed
+	for _, key := range []string{key1, key2} {
+		if key == "" {
+			continue
+		}
+		switch o := authn.VerifyStorageSASOutcome(key, r, now); o {
+		case authn.StorageSASValid:
+			return true
+		case authn.StorageSASPermissionMismatch:
+			outcome = authn.StorageSASPermissionMismatch
+		}
+	}
+	if outcome == authn.StorageSASPermissionMismatch {
+		storageError(w, r, http.StatusForbidden, "AuthorizationPermissionMismatch",
+			"This request is not authorized to perform this operation using this permission.")
 		return false
 	}
-	return true
+	storageError(w, r, http.StatusForbidden, "AuthenticationFailed", "SAS signature invalid")
+	return false
 }
 
 func (h *Handler) requireBearerARM(w http.ResponseWriter, r *http.Request, action, scope string) bool {

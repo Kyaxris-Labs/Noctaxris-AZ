@@ -2,6 +2,7 @@ package eventgrid
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -39,6 +40,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+base+"/topics/{name}", h.getTopic)
 	mux.HandleFunc("PATCH "+base+"/topics/{name}", h.patchTopic)
 	mux.HandleFunc("DELETE "+base+"/topics/{name}", h.deleteTopic)
+	mux.HandleFunc("POST "+base+"/topics/{name}/listKeys", h.listTopicKeys)
 
 	// Topic-scoped event subscriptions. Azure CLI and the generated SDK use
 	// the extension-resource path with a second providers/Microsoft.EventGrid
@@ -313,7 +315,7 @@ func (h *Handler) putSubscription(w http.ResponseWriter, r *http.Request) {
 	if !h.require(w, r, "Microsoft.EventGrid/eventSubscriptions/write", source.scope) {
 		return
 	}
-	if !h.verifyTopicForSource(w, source) {
+	if !h.verifyTopicForSource(w, &source) {
 		return
 	}
 	body, ok := readJSONObject(w, r, "invalid subscription body")
@@ -335,6 +337,13 @@ func (h *Handler) putSubscription(w http.ResponseWriter, r *http.Request) {
 	meta.Topic = source.topic
 	meta.SubscriptionID = source.sub
 	meta.ResourceGroup = source.rg
+	if existed {
+		meta.SourceScope = existing.SourceScope
+		meta.Name = existing.Name
+		meta.Topic = existing.Topic
+		meta.SubscriptionID = existing.SubscriptionID
+		meta.ResourceGroup = existing.ResourceGroup
+	}
 	if !existed || destChanged {
 		if err := handshakeWebhook(meta.DestinationURL, ""); err != nil {
 			azerrors.WriteARM(w, http.StatusBadRequest, "InvalidRequest", "subscription validation failed: "+err.Error())
@@ -374,7 +383,7 @@ func (h *Handler) patchSubscription(w http.ResponseWriter, r *http.Request) {
 	if !h.require(w, r, "Microsoft.EventGrid/eventSubscriptions/write", source.scope) {
 		return
 	}
-	if !h.verifyTopicForSource(w, source) {
+	if !h.verifyTopicForSource(w, &source) {
 		return
 	}
 	existing, existed, err := h.Store.GetEventGridSubscriptionMeta(source.scope, source.name)
@@ -401,11 +410,11 @@ func (h *Handler) patchSubscription(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	meta.SourceScope = source.scope
-	meta.Name = source.name
-	meta.Topic = source.topic
-	meta.SubscriptionID = source.sub
-	meta.ResourceGroup = source.rg
+	meta.SourceScope = existing.SourceScope
+	meta.Name = existing.Name
+	meta.Topic = existing.Topic
+	meta.SubscriptionID = existing.SubscriptionID
+	meta.ResourceGroup = existing.ResourceGroup
 	meta.CreatedAt = existing.CreatedAt
 	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if meta.CreatedAt == "" {
@@ -431,7 +440,7 @@ func (h *Handler) getSubscription(w http.ResponseWriter, r *http.Request) {
 	if !h.require(w, r, "Microsoft.EventGrid/eventSubscriptions/read", source.scope) {
 		return
 	}
-	if !h.verifyTopicForSource(w, source) {
+	if !h.verifyTopicForSource(w, &source) {
 		return
 	}
 	meta, found, err := h.Store.GetEventGridSubscriptionMeta(source.scope, source.name)
@@ -457,7 +466,7 @@ func (h *Handler) deleteSubscription(w http.ResponseWriter, r *http.Request) {
 	if !h.require(w, r, "Microsoft.EventGrid/eventSubscriptions/delete", source.scope) {
 		return
 	}
-	if !h.verifyTopicForSource(w, source) {
+	if !h.verifyTopicForSource(w, &source) {
 		return
 	}
 	found, err := h.Store.DeleteEventGridSubscriptionMeta(source.scope, source.name)
@@ -486,11 +495,11 @@ func (h *Handler) listTopicSubscriptions(w http.ResponseWriter, r *http.Request)
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
-	_ = row
 	if !exists {
 		topicNotFound(w, sub, rg, topic)
 		return
 	}
+	scope = topicScope(row.SubscriptionID, row.ResourceGroup, row.Name)
 	rows, err := h.Store.ListEventGridSubscriptionsBySource(scope)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
@@ -574,11 +583,11 @@ func (h *Handler) subscriptionSource(w http.ResponseWriter, r *http.Request) (su
 	return info, true
 }
 
-func (h *Handler) verifyTopicForSource(w http.ResponseWriter, source subscriptionSourceInfo) bool {
+func (h *Handler) verifyTopicForSource(w http.ResponseWriter, source *subscriptionSourceInfo) bool {
 	if source.topic == "" {
 		return true
 	}
-	_, exists, err := h.Store.GetEventGridTopicInScope(source.sub, source.rg, source.topic)
+	row, exists, err := h.Store.GetEventGridTopicInScope(source.sub, source.rg, source.topic)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return false
@@ -587,7 +596,32 @@ func (h *Handler) verifyTopicForSource(w http.ResponseWriter, source subscriptio
 		topicNotFound(w, source.sub, source.rg, source.topic)
 		return false
 	}
+	source.sub = row.SubscriptionID
+	source.rg = row.ResourceGroup
+	source.topic = row.Name
+	source.scope = topicScope(row.SubscriptionID, row.ResourceGroup, row.Name)
 	return true
+}
+
+func (h *Handler) listTopicKeys(w http.ResponseWriter, r *http.Request) {
+	if !checkAPIVersion(w, r) {
+		return
+	}
+	sub, rg, name := r.PathValue("sub"), r.PathValue("rg"), r.PathValue("name")
+	if !h.require(w, r, "Microsoft.EventGrid/topics/listKeys/action", topicScope(sub, rg, name)) {
+		return
+	}
+	row, ok, err := h.Store.GetEventGridTopicInScope(sub, rg, name)
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	if !ok {
+		topicNotFound(w, sub, rg, name)
+		return
+	}
+	key1, key2 := h.Store.EventGridTopicKeys(row.SubscriptionID, row.ResourceGroup, row.Name)
+	writeJSON(w, http.StatusOK, map[string]any{"key1": key1, "key2": key2})
 }
 
 func buildSubscriptionMeta(body map[string]any, existing store.EventGridSubscriptionMeta, existed, patch bool) (store.EventGridSubscriptionMeta, bool, error) {
@@ -795,9 +829,15 @@ func subscriptionJSON(m store.EventGridSubscriptionMeta) map[string]any {
 	if m.Topic != "" {
 		props["topic"] = "/subscriptions/" + m.SubscriptionID + "/resourceGroups/" + m.ResourceGroup +
 			"/providers/Microsoft.EventGrid/topics/" + m.Topic
+	} else if m.SourceScope != "" {
+		props["topic"] = m.SourceScope
 	}
 	return map[string]any{
-		"id":         m.SourceScope + "/providers/Microsoft.EventGrid/eventSubscriptions/" + m.Name,
+		// Topic-scoped event subscriptions are ARM extension resources, so the
+		// real resource ID carries a second providers/Microsoft.EventGrid segment
+		// beneath the topic. Resource-group and subscription-scoped subscriptions
+		// keep the standard single-provider shape through SourceScope.
+		"id":         strings.TrimRight(m.SourceScope, "/") + "/providers/Microsoft.EventGrid/eventSubscriptions/" + m.Name,
 		"name":       m.Name,
 		"type":       "Microsoft.EventGrid/eventSubscriptions",
 		"properties": props,
@@ -816,13 +856,40 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 	if exists {
 		scope = topicScope(sub, rg, topic)
 	}
-	if _, ok := azauth.RequireDataPlaneBearer(w, r, h.Auth, h.Authz, authn.Principal.AllowsEventGrid,
-		"Microsoft.EventGrid/topics/send/action", scope); !ok {
-		return
-	}
-	if !exists {
-		azerrors.WriteARM(w, http.StatusNotFound, "ResourceNotFound", "Topic not found.")
-		return
+	if key := strings.TrimSpace(r.Header.Get("aeg-sas-key")); key != "" {
+		if !exists {
+			azerrors.WriteARM(w, http.StatusNotFound, "ResourceNotFound", "Topic not found.")
+			return
+		}
+		row, ok, err := h.Store.GetEventGridTopicInScope(sub, rg, topic)
+		if err != nil {
+			azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
+			return
+		}
+		if !ok {
+			azerrors.WriteARM(w, http.StatusNotFound, "ResourceNotFound", "Topic not found.")
+			return
+		}
+		if topicLocalAuthDisabled(row) {
+			azerrors.WriteARM(w, http.StatusUnauthorized, "AuthenticationFailed", "Local authentication is disabled for this topic.")
+			return
+		}
+		key1, key2 := h.Store.EventGridTopicKeys(row.SubscriptionID, row.ResourceGroup, row.Name)
+		valid1 := subtle.ConstantTimeCompare([]byte(key), []byte(key1)) == 1
+		valid2 := subtle.ConstantTimeCompare([]byte(key), []byte(key2)) == 1
+		if !valid1 && !valid2 {
+			azerrors.WriteARM(w, http.StatusUnauthorized, "AuthenticationFailed", "Invalid access key.")
+			return
+		}
+	} else {
+		if _, ok := azauth.RequireDataPlaneBearer(w, r, h.Auth, h.Authz, authn.Principal.AllowsEventGrid,
+			"Microsoft.EventGrid/topics/send/action", scope); !ok {
+			return
+		}
+		if !exists {
+			azerrors.WriteARM(w, http.StatusNotFound, "ResourceNotFound", "Topic not found.")
+			return
+		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
@@ -899,6 +966,15 @@ func (h *Handler) deliverHeldEvents(topic, filterJSON, dest string) {
 func (h *Handler) require(w http.ResponseWriter, r *http.Request, action, scope string) bool {
 	_, ok := azauth.RequireARMBearer(w, r, h.Auth, h.Authz, action, scope)
 	return ok
+}
+
+func topicLocalAuthDisabled(row store.EventGridTopicMeta) bool {
+	props := decodeObject(row.PropertiesJSON)
+	if props == nil {
+		return false
+	}
+	disabled, _ := props["disableLocalAuth"].(bool)
+	return disabled
 }
 
 func topicScope(sub, rg, name string) string {

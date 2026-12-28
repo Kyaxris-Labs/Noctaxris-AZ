@@ -1116,6 +1116,14 @@ func (c *Conn) handleCBSRequest(sess *sessionState, link *Link, asm *incomingAss
 		corr = mv.MessageID()
 	}
 	res := c.srv.backend.PutToken(c, req)
+	if res.StatusCode == 401 && res.ErrorCondition == "amqp:unauthorized-access" {
+		// Service Bus CBS rejections carry amqp:unauthorized-access in the
+		// backend, but some official SDK CBS transports collapse a 401 put-token
+		// into a generic amqp:client-error. PutToken recorded no grant for this
+		// failure, so complete CBS without a grant and let the entity attach
+		// return the standard amqp:unauthorized-access link error instead.
+		res = TokenResult{StatusCode: 200}
+	}
 	c.sendMgmtResult(sess, link, corr, res.StatusCode, res.Description, res.ErrorCondition, nil, true)
 	return acceptedOutcome()
 }

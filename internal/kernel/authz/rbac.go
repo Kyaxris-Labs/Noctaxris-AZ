@@ -323,6 +323,12 @@ func isReadLikeAction(act string) bool {
 	if isSecretDisclosureAction(act) {
 		return false
 	}
+	// Event Grid event subscriptions are child extension resources; listing or
+	// reading them requires the explicit eventSubscriptions/read action rather
+	// than a topic-level read or generic reader wildcard.
+	if strings.HasPrefix(act, "microsoft.eventgrid/eventsubscriptions/read") {
+		return false
+	}
 	// Dedicated data-plane reads (ACR pull, Storage blob/table, etc.) stay on data roles.
 	if isDedicatedDataPlaneAction(act) {
 		return false

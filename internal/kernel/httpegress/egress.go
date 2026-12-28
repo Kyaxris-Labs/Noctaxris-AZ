@@ -17,26 +17,32 @@ const (
 )
 
 // Allowed reports whether destURL may be fetched for lab push/webhook delivery.
+// When an allowlist is configured, loopback destinations must also match an
+// exact allowlist entry; the unconfigured loopback fallback only exists for
+// local development and tests.
 func Allowed(destURL string) error {
 	u, err := url.Parse(destURL)
 	if err != nil {
-		return fmt.Errorf("egress: invalid url: %w", err)
+		return fmt.Errorf("egress: invalid destination url")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("egress: scheme %q not allowed", u.Scheme)
+		return fmt.Errorf("egress: scheme not allowed")
 	}
 	host := u.Hostname()
 	if isLabLocal(u) {
+		if strings.TrimSpace(os.Getenv(EnvHTTPAllowlist)) != "" && !exactAllowlisted(destURL) {
+			return fmt.Errorf("egress: destination is not allowlisted")
+		}
 		return nil
 	}
 	if !egressEnabled() {
-		return fmt.Errorf("egress: denied (set %s=1 and allowlist)", EnvHTTPEgress)
+		return fmt.Errorf("egress: external delivery is disabled")
 	}
 	if !exactAllowlisted(destURL) {
-		return fmt.Errorf("egress: url not in %s", EnvHTTPAllowlist)
+		return fmt.Errorf("egress: destination is not allowlisted")
 	}
 	if isPrivateOrMetadataHost(host) {
-		return fmt.Errorf("egress: private/metadata host denied")
+		return fmt.Errorf("egress: destination host is not allowed")
 	}
 	return nil
 }

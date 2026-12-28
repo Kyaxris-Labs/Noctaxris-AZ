@@ -108,6 +108,18 @@ func storageTimeNow() string {
 	return time.Now().UTC().Truncate(time.Second).Format(http.TimeFormat)
 }
 
+// storageHTTPTime converts a persisted RFC3339 storage timestamp to the HTTP
+// date format used in Last-Modified and XML list responses.
+func storageHTTPTime(raw string) string {
+	raw = strings.TrimSpace(raw)
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, http.TimeFormat} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC().Truncate(time.Second).Format(http.TimeFormat)
+		}
+	}
+	return time.Unix(0, 0).UTC().Format(http.TimeFormat)
+}
+
 func storageETagFor(parts ...[]byte) string {
 	h := sha256.New()
 	for _, part := range parts {

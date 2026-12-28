@@ -14,9 +14,11 @@ ARM vault CRUD lite plus data-plane secrets and keys with sealed storage.
 | Data plane | `/keyvault/{name}/secrets/{secret}` , `/keyvault/{name}/keys/{key}` , `/keyvault/{name}/certificates/{cert}` |
 | Soft-delete | `DELETE /keyvault/{name}/secrets/{secret}` ; `POST /keyvault/{name}/deletedsecrets/{secret}/recover` |
 
-Bearer required on data plane (WWW-Authenticate on 401). Data plane resource / token `aud` is `https://vault.azure.net` (not ARM or Graph `aud`).
+Bearer required on data plane (WWW-Authenticate on 401). Data plane resource / token `aud` is `https://vault.azure.net` (not ARM or Graph `aud`). A valid token minted for another audience returns HTTP 401 `InvalidAuthenticationTokenAudience` with the vault challenge and an audience error message, not the missing-Bearer `AKV10000` error.
 
-Data-plane routes accept `api-version` values `7.0`, `7.1`, `7.2`, `7.3`, `7.4`, `7.5`, `7.6`, `2016-10-01`, and `2026-04-01` (the default used by `azure-keyvault-secrets` 4.12). Requests that omit `api-version` keep working for lab clients; an unsupported value returns HTTP 400 `BadParameter` on secret, key, and certificate routes, including certificate set and key encrypt/decrypt.
+Data-plane routes require `api-version` and accept `7.0`, `7.1`, `7.2`, `7.3`, `7.4`, `7.5`, `7.6`, `2016-10-01`, and `2026-04-01` (the default used by `azure-keyvault-secrets` 4.12). A missing or unsupported `api-version` returns HTTP 400 `BadParameter` on secret, key, and certificate routes, including certificate set and key encrypt/decrypt. The query parameter is required for both path-style `/keyvault/{name}/...` and host-root requests.
+
+Secret, key, and certificate `id`/`kid`/`sid`/`recoveryId` values follow the route shape: path-style requests return `{scheme}://{host}/keyvault/{name}/...`, while host-root requests return `{scheme}://{host}/...`. `X-Forwarded-Proto` and `X-Forwarded-Host` take precedence when present, otherwise the request scheme and `Host` are used. `WWW-Authenticate` `authorization` uses the same request origin (or the configured `AuthorizationURL`), never an internal listener address.
 
 ## Authz
 
@@ -42,7 +44,7 @@ Data-plane routes accept `api-version` values `7.0`, `7.1`, `7.2`, `7.3`, `7.4`,
 
 ## Emulator limits
 
-- Single listener path prefix `/keyvault/{name}` (not per-vault hostnames)
+- Path-style vault prefix `/keyvault/{name}` plus host-root compatibility routes (not per-vault TLS hostnames)
 - No real FIPS HSM
 
 ## Deferred depth
@@ -62,5 +64,5 @@ curl -s -H "Authorization: Bearer $TOKEN" -X PUT \
 curl -s -H "Authorization: Bearer $TOKEN" -X PUT \
   -H "Content-Type: application/json" \
   -d '{"value":"s3cret"}' \
-  "http://127.0.0.1:4599/keyvault/kv1/secrets/demo"
+  "http://127.0.0.1:4599/keyvault/kv1/secrets/demo?api-version=7.4"
 ```

@@ -7,15 +7,26 @@ import (
 
 // BlobRecord is a blob list/read row used by the standard Storage data plane.
 type BlobRecord struct {
-	Name        string
-	Content     []byte
-	ContentType string
+	Name         string
+	Content      []byte
+	ContentType  string
+	CreatedAt    string
+	UpdatedAt    string
+	MetadataJSON string
+	TagsJSON     string
+}
+
+const blobRecordColumns = `name, content, content_type, created_at, updated_at, metadata_json, tags_json`
+
+func scanBlobRecord(scanner interface{ Scan(...any) error }) (BlobRecord, error) {
+	var rec BlobRecord
+	err := scanner.Scan(&rec.Name, &rec.Content, &rec.ContentType, &rec.CreatedAt, &rec.UpdatedAt, &rec.MetadataJSON, &rec.TagsJSON)
+	return rec, err
 }
 
 // ListBlobRecords returns blob content metadata for standard blob enumeration.
 func (s *Store) ListBlobRecords(account, container string) ([]BlobRecord, error) {
-	rows, err := s.db.Query(`
-SELECT name, content, content_type FROM blobs
+	rows, err := s.db.Query(`SELECT `+blobRecordColumns+` FROM blobs
 WHERE account = ? AND container = ? ORDER BY name`, account, container)
 	if err != nil {
 		return nil, err
@@ -23,13 +34,27 @@ WHERE account = ? AND container = ? ORDER BY name`, account, container)
 	defer rows.Close()
 	var out []BlobRecord
 	for rows.Next() {
-		var rec BlobRecord
-		if err := rows.Scan(&rec.Name, &rec.Content, &rec.ContentType); err != nil {
+		rec, err := scanBlobRecord(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+// GetBlobRecord loads a single blob row including timestamps, metadata, and tags.
+func (s *Store) GetBlobRecord(account, container, name string) (BlobRecord, bool, error) {
+	row := s.db.QueryRow(`SELECT `+blobRecordColumns+` FROM blobs
+WHERE account = ? AND container = ? AND name = ?`, account, container, name)
+	rec, err := scanBlobRecord(row)
+	if err == sql.ErrNoRows {
+		return BlobRecord{}, false, nil
+	}
+	if err != nil {
+		return BlobRecord{}, false, err
+	}
+	return rec, true, nil
 }
 
 // ContainerExists reports whether a named blob container exists for an account.

@@ -190,22 +190,22 @@ func (b *ServiceBusBackend) PutToken(conn *Conn, req TokenRequest) TokenResult {
 	tokenType := strings.ToLower(strings.TrimSpace(req.TokenType))
 	token := strings.TrimSpace(req.Token)
 	if token == "" {
-		return TokenResult{StatusCode: 401, Description: "CBS Put token failed: token is empty."}
+		return TokenResult{StatusCode: 401, Description: "CBS Put token failed: token is empty.", ErrorCondition: "amqp:unauthorized-access"}
 	}
 	// The Python SDK labels CBS tokens "jwt" for some credential paths even
 	// when the token value is a SharedAccessSignature; classify by content.
 	isSAS := strings.HasPrefix(strings.ToLower(token), "sharedaccesssignature ")
 	if !isSAS {
 		if strings.Contains(tokenType, "jwt") || strings.Count(token, ".") == 2 {
-			return TokenResult{StatusCode: 401, Description: "CBS Put token failed: JWT tokens are not enabled for this entity."}
+			return TokenResult{StatusCode: 401, Description: "CBS Put token failed: JWT tokens are not enabled for this entity.", ErrorCondition: "amqp:unauthorized-access"}
 		}
 		if tokenType != "" && !strings.Contains(tokenType, "sastoken") {
-			return TokenResult{StatusCode: 401, Description: fmt.Sprintf("CBS Put token failed: unsupported token type %q.", req.TokenType)}
+			return TokenResult{StatusCode: 401, Description: fmt.Sprintf("CBS Put token failed: unsupported token type %q.", req.TokenType), ErrorCondition: "amqp:unauthorized-access"}
 		}
 	}
 	entry, reason := b.verifySASToken(conn, token, req.Audience, true)
 	if entry == nil {
-		return TokenResult{StatusCode: 401, Description: "CBS Put token failed: " + reason}
+		return TokenResult{StatusCode: 401, Description: "CBS Put token failed: " + reason, ErrorCondition: "amqp:unauthorized-access"}
 	}
 	st := sbState(conn)
 	st.entries = pruneSBAuthEntries(st.entries, b.now())
@@ -1012,7 +1012,7 @@ func (b *ServiceBusBackend) Management(conn *Conn, link *Link, req ManagementReq
 		allowSend, allowListen = true, true
 	}
 	if _, ok := b.authorize(conn, meta.Namespace, meta.Queue, allowSend, allowListen); !ok {
-		return ManagementResult{StatusCode: 401, Description: "Unauthorized access. The token does not grant the required right.", ErrorCondition: "com.microsoft:auth-failed"}
+		return ManagementResult{StatusCode: 401, Description: "Unauthorized access. The token does not grant the required right.", ErrorCondition: "amqp:unauthorized-access"}
 	}
 	subqueue := meta.SubQueue != ""
 	switch op {

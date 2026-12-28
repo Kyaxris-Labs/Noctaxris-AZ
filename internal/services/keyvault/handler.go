@@ -122,14 +122,46 @@ func (h *Handler) resolveHostVault(r *http.Request) (string, bool) {
 	return "", false
 }
 
-func validDataPlaneAPIVersion(r *http.Request) bool {
+func dataPlaneAPIVersionValues(r *http.Request) ([]string, bool) {
 	if r == nil || r.URL == nil {
-		return true
+		return nil, false
 	}
 	versions, present := r.URL.Query()["api-version"]
+	if !present || len(versions) == 0 {
+		return nil, false
+	}
+	return versions, true
+}
+
+func validDataPlaneAPIVersion(r *http.Request) bool {
+	versions, present := dataPlaneAPIVersionValues(r)
 	if !present {
+		return false
+	}
+	v := strings.TrimSpace(versions[0])
+	switch v {
+	case "7.0", "7.1", "7.2", "7.3", "7.4", "7.5", "7.6", "2026-04-01", "2016-10-01":
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *Handler) checkDataPlaneVersion(w http.ResponseWriter, r *http.Request) bool {
+	versions, present := dataPlaneAPIVersionValues(r)
+	if !present {
+		kvError(w, http.StatusBadRequest, "BadParameter", "The parameter 'api-version' is required.")
+		return false
+	}
+	if validDataPlaneAPIVersionWithValues(versions) {
 		return true
 	}
+	kvError(w, http.StatusBadRequest, "BadParameter",
+		"The parameter 'api-version' is invalid. Valid values are 7.0, 7.1, 7.2, 7.3, 7.4, 7.5, 7.6, 2016-10-01 and 2026-04-01.")
+	return false
+}
+
+func validDataPlaneAPIVersionWithValues(versions []string) bool {
 	v := ""
 	if len(versions) > 0 {
 		v = strings.TrimSpace(versions[0])
@@ -140,15 +172,6 @@ func validDataPlaneAPIVersion(r *http.Request) bool {
 	default:
 		return false
 	}
-}
-
-func (h *Handler) checkDataPlaneVersion(w http.ResponseWriter, r *http.Request) bool {
-	if validDataPlaneAPIVersion(r) {
-		return true
-	}
-	kvError(w, http.StatusBadRequest, "BadParameter",
-		"The parameter 'api-version' is invalid. Valid values are 7.0, 7.1, 7.2, 7.3, 7.4, 7.5, 7.6 and 2026-04-01.")
-	return false
 }
 
 func (h *Handler) putVault(w http.ResponseWriter, r *http.Request) {
@@ -987,7 +1010,9 @@ func normalizeKey(key []byte) []byte {
 
 func (h *Handler) vaultURI(r *http.Request, vault string) string {
 	if isLocalHostRequest(r) {
-		return requestScheme(r) + "://" + strings.TrimSpace(r.Host) + "/keyvault/" + vault
+		if host := requestHost(r); host != "" {
+			return requestScheme(r) + "://" + host + "/keyvault/" + vault
+		}
 	}
 	return "https://" + vault + ".vault.azure.net/"
 }
@@ -997,22 +1022,52 @@ func (h *Handler) dataPlaneBase(r *http.Request, vault string) string {
 }
 
 func requestScheme(r *http.Request) string {
-	if r != nil && r.TLS != nil {
-		return "https"
+	if r == nil {
+		return "http"
 	}
-	if r != nil {
-		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
-			return strings.ToLower(strings.TrimSpace(strings.Split(proto, ",")[0]))
+	if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+		if i := strings.IndexByte(proto, ','); i >= 0 {
+			proto = proto[:i]
+		}
+		p := strings.ToLower(strings.TrimSpace(proto))
+		if p == "http" || p == "https" {
+			return p
 		}
 	}
+	if r.TLS != nil {
+		return "https"
+	}
 	return "http"
+}
+
+func requestHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwd != "" {
+		if i := strings.IndexByte(fwd, ','); i >= 0 {
+			fwd = fwd[:i]
+		}
+		if host := strings.TrimSpace(fwd); host != "" {
+			return host
+		}
+	}
+	return strings.TrimSpace(r.Host)
+}
+
+func requestOrigin(r *http.Request) string {
+	host := requestHost(r)
+	if host == "" {
+		return ""
+	}
+	return requestScheme(r) + "://" + host
 }
 
 func isLocalHostRequest(r *http.Request) bool {
 	if r == nil {
 		return true
 	}
-	host := strings.ToLower(strings.TrimSpace(r.Host))
+	host := strings.ToLower(requestHost(r))
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
@@ -1064,8 +1119,6 @@ func secretTags(meta store.KeyVaultSecretMeta) map[string]string {
 }
 
 func secretBundle(r *http.Request, meta store.KeyVaultSecretMeta, value string, includeValue bool) map[string]any {
-	base := strings.TrimSuffix(requestBasePath(r, meta.Vault), "/")
-	_ = base
 	id := ""
 	if r != nil {
 		id = requestBasePath(r, meta.Vault) + "/secrets/" + meta.Name + "/" + meta.Version
@@ -1090,30 +1143,34 @@ func secretBundle(r *http.Request, meta store.KeyVaultSecretMeta, value string, 
 }
 
 func requestBasePath(r *http.Request, vault string) string {
-	host := strings.TrimSpace(r.Host)
-	if host == "" {
-		host = "127.0.0.1:4599"
+	if r == nil {
+		return ""
 	}
-	return requestScheme(r) + "://" + host
+	origin := requestOrigin(r)
+	pathStyle := r.URL != nil && strings.HasPrefix(r.URL.Path, "/keyvault/")
+	if pathStyle {
+		vault = strings.TrimSpace(vault)
+		if vault == "" && r.URL != nil {
+			rest := strings.TrimPrefix(r.URL.Path, "/keyvault/")
+			if i := strings.IndexByte(rest, '/'); i > 0 {
+				vault = rest[:i]
+			}
+		}
+		if vault != "" {
+			if origin == "" {
+				return "/keyvault/" + vault
+			}
+			return origin + "/keyvault/" + vault
+		}
+	}
+	return origin
 }
 
 // dataPlanePagingBase keeps the explicit /keyvault/{vault} prefix when the
 // client entered through the path-style route so SDK continuation links stay
 // scoped to the same vault.
 func (h *Handler) dataPlanePagingBase(r *http.Request, vault string) string {
-	host := strings.TrimSpace(r.Host)
-	if host == "" {
-		host = "127.0.0.1:4599"
-	}
-	hostName := strings.ToLower(host)
-	if hn, _, err := net.SplitHostPort(hostName); err == nil {
-		hostName = hn
-	}
-	hostName = strings.TrimSuffix(hostName, ".")
-	if !strings.HasSuffix(hostName, ".vault.azure.net") && r.URL != nil && strings.HasPrefix(r.URL.Path, "/keyvault/") {
-		return requestScheme(r) + "://" + host + "/keyvault/" + vault
-	}
-	return requestScheme(r) + "://" + host
+	return requestBasePath(r, vault)
 }
 
 func secretMetadataJSON(r *http.Request, meta store.KeyVaultSecretMeta) map[string]any {
@@ -1187,9 +1244,12 @@ func paginateMetadata(all []store.KeyVaultSecretMeta, r *http.Request, nextBase 
 }
 
 func (h *Handler) requireDataPlaneBearer(w http.ResponseWriter, r *http.Request, action string) bool {
-	authzURL := h.AuthorizationURL
+	authzURL := strings.TrimSpace(h.AuthorizationURL)
 	if authzURL == "" {
-		authzURL = "http://127.0.0.1:4599"
+		authzURL = requestOrigin(r)
+	}
+	if authzURL == "" {
+		authzURL = "https://login.microsoftonline.com/common"
 	}
 	resource := h.Resource
 	if resource == "" {
@@ -1210,7 +1270,7 @@ func (h *Handler) requireDataPlaneBearer(w http.ResponseWriter, r *http.Request,
 		return false
 	}
 	if !p.AllowsVault() {
-		azerrors.KeyVaultUnauthenticated(w, authzURL, resource)
+		azerrors.KeyVaultInvalidAudience(w, authzURL, resource)
 		return false
 	}
 	if p.IsRoot {

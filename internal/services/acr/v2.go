@@ -875,6 +875,9 @@ func registryServiceAllowed(service string, r *http.Request) bool {
 	if svc == host {
 		return true
 	}
+	if svcName, hostName := registryNameFromHost(svc), registryNameFromHost(host); svcName != "" && hostName != "" && strings.EqualFold(svcName, hostName) {
+		return true
+	}
 	return false
 }
 
@@ -921,13 +924,30 @@ func servicesCompatible(tokenService, requestSvc string, r *http.Request) bool {
 	if a == host || b == host {
 		return true
 	}
+	if aName, bName := registryNameFromHost(a), registryNameFromHost(b); aName != "" && bName != "" && strings.EqualFold(aName, bName) {
+		return true
+	}
+	if hostName := registryNameFromHost(host); hostName != "" {
+		if aName := registryNameFromHost(a); aName != "" && strings.EqualFold(aName, hostName) {
+			return true
+		}
+		if bName := registryNameFromHost(b); bName != "" && strings.EqualFold(bName, hostName) {
+			return true
+		}
+	}
 	return false
 }
 
 func registryServiceHostMatches(service, host string) bool {
 	a := normalizeService(service)
 	b := normalizeService(host)
-	return a == "" || b == "" || a == b || a == authn.AudienceACRService || b == authn.AudienceACRService
+	if a == "" || b == "" || a == b || a == authn.AudienceACRService || b == authn.AudienceACRService {
+		return true
+	}
+	if aName, bName := registryNameFromHost(a), registryNameFromHost(b); aName != "" && bName != "" && strings.EqualFold(aName, bName) {
+		return true
+	}
+	return false
 }
 
 func scopeChallenge(scopeRaw string) string {
@@ -1190,6 +1210,10 @@ func (h *Handler) authorizeV2(w http.ResponseWriter, r *http.Request, repo strin
 		if r != nil {
 			authzRegistry = registryNameFromHost(r.Host)
 		}
+		if authzRegistry == "" {
+			writeRegistryError(w, http.StatusForbidden, "DENIED", "access denied")
+			return false
+		}
 		ok, err := h.Authz.Evaluate(p.ID, p.IsRoot, "Microsoft.ContainerRegistry/registries/pull/read", h.authzScopeForRegistry(authzRegistry))
 		if err != nil {
 			writeRegistryError(w, http.StatusInternalServerError, "UNKNOWN", "authorization failed")
@@ -1422,7 +1446,7 @@ func registryNameFromHost(host string) string {
 		return ""
 	}
 	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
+		host = strings.Trim(h, "[]")
 	}
 	host = strings.TrimSuffix(host, ".")
 	for _, suffix := range []string{".azurecr.io", ".containerregistry.azure.net"} {
@@ -1433,7 +1457,59 @@ func registryNameFromHost(host string) string {
 			}
 		}
 	}
+	// Azure CLI cloud registration can point the ACR login-server suffix at a
+	// challenge wildcard DNS name such as ironvale.127.0.0.1.nip.io:32804.
+	// Resolve the first label only when the remainder is a real embedded IP.
+	for _, suffix := range []string{".nip.io", ".sslip.io", ".xip.io"} {
+		if !strings.HasSuffix(host, suffix) {
+			continue
+		}
+		prefix := strings.TrimSuffix(host, suffix)
+		parts := strings.Split(prefix, ".")
+		if len(parts) < 2 {
+			return ""
+		}
+		name := parts[0]
+		if !validRegistryHostLabel(name) {
+			return ""
+		}
+		if embeddedHostIP(strings.Join(parts[1:], ".")) {
+			return name
+		}
+		return ""
+	}
 	return ""
+}
+
+func validRegistryHostLabel(label string) bool {
+	if label == "" || len(label) > 50 {
+		return false
+	}
+	for _, r := range label {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func embeddedHostIP(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	if ip := net.ParseIP(raw); ip != nil && ip.To4() != nil {
+		return true
+	}
+	// nip.io/sslip.io also accept dashed IPv4 labels such as 127-0-0-1.
+	if strings.Contains(raw, "-") && !strings.Contains(raw, ".") {
+		candidate := strings.ReplaceAll(raw, "-", ".")
+		if ip := net.ParseIP(candidate); ip != nil && ip.To4() != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Handler) registryRepositories(r *http.Request) ([]string, error) {
@@ -1557,15 +1633,15 @@ func (h *Handler) serveACRV1Tags(w http.ResponseWriter, r *http.Request, repo, t
 		writeRegistryError(w, http.StatusInternalServerError, "UNKNOWN", "tag lookup failed")
 		return
 	}
-	tagMap := map[string]string{}
+	tagMap := map[string]store.ACRManifestRow{}
 	for _, row := range rows {
 		if strings.HasPrefix(row.Reference, "sha256:") {
 			continue
 		}
-		tagMap[row.Reference] = row.Digest
+		tagMap[row.Reference] = row
 	}
 	if tag != "" {
-		digest, ok := tagMap[tag]
+		row, ok := tagMap[tag]
 		if !ok {
 			writeRegistryError(w, http.StatusNotFound, "TAG_UNKNOWN", "tag unknown")
 			return
@@ -1573,7 +1649,7 @@ func (h *Handler) serveACRV1Tags(w http.ResponseWriter, r *http.Request, repo, t
 		writeJSON(w, http.StatusOK, map[string]any{
 			"registry":  h.resolveRegistryName(r, repo) + ".azurecr.io",
 			"imageName": repo,
-			"tag":       acrTagMetadata(tag, digest),
+			"tag":       h.acrTagMetadata(r, repo, repoKey, row),
 		})
 		return
 	}
@@ -1584,7 +1660,7 @@ func (h *Handler) serveACRV1Tags(w http.ResponseWriter, r *http.Request, repo, t
 	sort.Strings(names)
 	tags := make([]map[string]any, 0, len(names))
 	for _, name := range names {
-		tags = append(tags, acrTagMetadata(name, tagMap[name]))
+		tags = append(tags, h.acrTagMetadata(r, repo, repoKey, tagMap[name]))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"registry":  h.resolveRegistryName(r, repo) + ".azurecr.io",
@@ -1593,17 +1669,16 @@ func (h *Handler) serveACRV1Tags(w http.ResponseWriter, r *http.Request, repo, t
 	})
 }
 
-func acrTagMetadata(tag, digest string) map[string]any {
-	ts := time.Unix(0, 0).UTC().Format(time.RFC3339)
+func (h *Handler) acrTagMetadata(r *http.Request, repo, repoKey string, row store.ACRManifestRow) map[string]any {
+	info := h.acrManifestConfigInfo(row)
+	created, updated := acrRowTimes(row, info.created)
 	return map[string]any{
-		"name":           tag,
-		"digest":         digest,
-		"createdTime":    ts,
-		"lastUpdateTime": ts,
-		"signed":         false,
-		"changeableAttributes": map[string]any{
-			"deleteEnabled": true, "writeEnabled": true, "listEnabled": true, "readEnabled": true,
-		},
+		"name":                 row.Reference,
+		"digest":               row.Digest,
+		"createdTime":          created,
+		"lastUpdateTime":       updated,
+		"signed":               h.acrManifestSigned(repoKey, row.Digest),
+		"changeableAttributes": h.acrChangeableAttributes(r, repo),
 	}
 }
 
@@ -1651,7 +1726,7 @@ func (h *Handler) serveACRV1Manifests(w http.ResponseWriter, r *http.Request, re
 	for _, row := range rows {
 		if row.Reference == row.Digest {
 			if _, ok := byDigest[row.Digest]; !ok {
-				byDigest[row.Digest] = h.acrManifestMetadata(row)
+				byDigest[row.Digest] = h.acrManifestMetadata(r, repo, repoKey, row)
 				order = append(order, row.Digest)
 			}
 		} else if !strings.HasPrefix(row.Reference, "sha256:") {
@@ -1669,7 +1744,7 @@ func (h *Handler) serveACRV1Manifests(w http.ResponseWriter, r *http.Request, re
 		}
 		m, ok := byDigest[row.Digest]
 		if !ok {
-			m = h.acrManifestMetadataFromReference(row)
+			m = h.acrManifestMetadata(r, repo, repoKey, row)
 			byDigest[row.Digest] = m
 			order = append(order, row.Digest)
 		}
@@ -1686,7 +1761,7 @@ func (h *Handler) serveACRV1Manifests(w http.ResponseWriter, r *http.Request, re
 			writeRegistryError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown")
 			return
 		}
-		meta := h.acrManifestMetadata(row)
+		meta := h.acrManifestMetadata(r, repo, repoKey, row)
 		meta["digest"] = digest
 		tags := []string{}
 		for _, r2 := range rows {
@@ -1718,57 +1793,186 @@ func (h *Handler) serveACRV1Manifests(w http.ResponseWriter, r *http.Request, re
 	})
 }
 
-func (h *Handler) acrManifestMetadata(row store.ACRManifestRow) map[string]any {
-	return h.acrManifestMetadataFromReference(row)
+type acrManifestConfigInfo struct {
+	mediaType    string
+	digest       string
+	architecture string
+	osName       string
+	created      string
 }
 
-func (h *Handler) acrManifestMetadataFromReference(row store.ACRManifestRow) map[string]any {
-	cfgMedia := ""
-	cfgDigest := ""
-	if len(row.Content) > 0 {
-		var probe struct {
-			Config struct {
-				MediaType string `json:"mediaType"`
-				Digest    string `json:"digest"`
-			} `json:"config"`
-		}
-		_ = json.Unmarshal(row.Content, &probe)
-		cfgMedia = probe.Config.MediaType
-		cfgDigest = probe.Config.Digest
+func (h *Handler) acrManifestConfigInfo(row store.ACRManifestRow) acrManifestConfigInfo {
+	info := acrManifestConfigInfo{architecture: "amd64", osName: "linux"}
+	if len(row.Content) == 0 {
+		return info
 	}
-	architecture := "amd64"
-	osName := "linux"
-	if h != nil && h.Store != nil && strings.TrimSpace(cfgDigest) != "" {
-		if content, _, ok, err := h.Store.GetACRBlob(cfgDigest); err == nil && ok && len(content) > 0 {
+	var probe struct {
+		Config struct {
+			MediaType string `json:"mediaType"`
+			Digest    string `json:"digest"`
+		} `json:"config"`
+		Annotations map[string]string `json:"annotations"`
+	}
+	if json.Unmarshal(row.Content, &probe) != nil {
+		return info
+	}
+	info.mediaType = probe.Config.MediaType
+	info.digest = probe.Config.Digest
+	if probe.Annotations != nil {
+		info.created = strings.TrimSpace(probe.Annotations["org.opencontainers.image.created"])
+	}
+	if h != nil && h.Store != nil && strings.TrimSpace(info.digest) != "" {
+		if content, _, ok, err := h.Store.GetACRBlob(info.digest); err == nil && ok && len(content) > 0 {
 			var cfg struct {
 				Architecture string `json:"architecture"`
 				OS           string `json:"os"`
+				Created      string `json:"created"`
 			}
 			if json.Unmarshal(content, &cfg) == nil {
 				if strings.TrimSpace(cfg.Architecture) != "" {
-					architecture = cfg.Architecture
+					info.architecture = cfg.Architecture
 				}
 				if strings.TrimSpace(cfg.OS) != "" {
-					osName = cfg.OS
+					info.osName = cfg.OS
+				}
+				if strings.TrimSpace(cfg.Created) != "" {
+					info.created = strings.TrimSpace(cfg.Created)
 				}
 			}
 		}
 	}
-	ts := time.Unix(0, 0).UTC().Format(time.RFC3339)
+	return info
+}
+
+func (h *Handler) acrManifestMetadata(r *http.Request, repo, repoKey string, row store.ACRManifestRow) map[string]any {
+	info := h.acrManifestConfigInfo(row)
+	created, updated := acrRowTimes(row, info.created)
 	return map[string]any{
-		"digest":          row.Digest,
-		"imageSize":       len(row.Content),
-		"createdTime":     ts,
-		"lastUpdateTime":  ts,
-		"architecture":    architecture,
-		"os":              osName,
-		"mediaType":       row.MediaType,
-		"configMediaType": cfgMedia,
-		"tags":            []string{},
-		"changeableAttributes": map[string]any{
-			"deleteEnabled": true, "writeEnabled": true, "listEnabled": true, "readEnabled": true,
-		},
+		"digest":               row.Digest,
+		"imageSize":            len(row.Content),
+		"createdTime":          created,
+		"lastUpdateTime":       updated,
+		"architecture":         info.architecture,
+		"os":                   info.osName,
+		"mediaType":            row.MediaType,
+		"configMediaType":      info.mediaType,
+		"tags":                 []string{},
+		"signed":               h.acrManifestSigned(repoKey, row.Digest),
+		"changeableAttributes": h.acrChangeableAttributes(r, repo),
 	}
+}
+
+func parseACRTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func acrRowTimes(row store.ACRManifestRow, fallback string) (string, string) {
+	created, cok := parseACRTime(row.CreatedAt)
+	updated, uok := parseACRTime(row.UpdatedAt)
+	if !cok && !uok {
+		if t, ok := parseACRTime(fallback); ok {
+			created, updated, cok, uok = t, t, true, true
+		}
+	}
+	if !cok && uok {
+		created, cok = updated, true
+	}
+	if !uok && cok {
+		updated, uok = created, true
+	}
+	if !cok {
+		now := time.Now().UTC()
+		created, updated = now, now
+	}
+	return created.UTC().Format(time.RFC3339), updated.UTC().Format(time.RFC3339)
+}
+
+func (h *Handler) acrChangeableAttributes(r *http.Request, repo string) map[string]any {
+	canWrite := h.callerCanPush(r, repo)
+	return map[string]any{
+		"deleteEnabled": canWrite,
+		"writeEnabled":  canWrite,
+		"listEnabled":   true,
+		"readEnabled":   true,
+	}
+}
+
+func (h *Handler) callerCanPush(r *http.Request, repo string) bool {
+	if h == nil {
+		return false
+	}
+	p, err := h.authenticateRegistry(r)
+	if err != nil {
+		return false
+	}
+	registryName := h.resolveRegistryName(r, repo)
+	if claims, scoped := registryAccessClaims(r); scoped {
+		return claimsAllow(claims, repo, capPush, registryName)
+	}
+	return h.principalCan(p, registryName, "Microsoft.ContainerRegistry/registries/push/write")
+}
+
+func (h *Handler) acrManifestSigned(repoKey, digest string) bool {
+	if h == nil || h.Store == nil || strings.TrimSpace(repoKey) == "" || strings.TrimSpace(digest) == "" {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(digest))
+	targetHex := strings.TrimPrefix(target, "sha256:")
+	if targetHex == "" {
+		return false
+	}
+	rows, err := h.Store.ListACRManifestRows(repoKey)
+	if err != nil {
+		return false
+	}
+	for _, row := range rows {
+		if len(row.Content) == 0 {
+			continue
+		}
+		var probe struct {
+			ArtifactType string `json:"artifactType"`
+			Subject      struct {
+				Digest string `json:"digest"`
+			} `json:"subject"`
+			Config struct {
+				MediaType string `json:"mediaType"`
+			} `json:"config"`
+		}
+		if json.Unmarshal(row.Content, &probe) != nil {
+			continue
+		}
+		ref := strings.ToLower(strings.TrimSpace(row.Reference))
+		sigRef := targetHex != "" && (ref == targetHex+".sig" || ref == "sha256-"+targetHex+".sig" || ref == "sha256:"+targetHex+".sig")
+		if sigRef {
+			return true
+		}
+		artifact := strings.ToLower(strings.TrimSpace(probe.ArtifactType))
+		cfgType := strings.ToLower(strings.TrimSpace(probe.Config.MediaType))
+		signatureArtifact := strings.Contains(artifact, "signature") ||
+			strings.Contains(artifact, "notary") ||
+			strings.Contains(artifact, "cosign") ||
+			strings.HasSuffix(artifact, ".sig") ||
+			strings.Contains(cfgType, "signature") ||
+			strings.HasSuffix(cfgType, ".sig")
+		if !signatureArtifact {
+			continue
+		}
+		subject := strings.ToLower(strings.TrimSpace(probe.Subject.Digest))
+		subjectHex := strings.TrimPrefix(subject, "sha256:")
+		if subjectHex == targetHex || subject == target {
+			return true
+		}
+	}
+	return false
 }
 
 func findManifestRowForACR(rows []store.ACRManifestRow, ref string) (store.ACRManifestRow, string, bool) {

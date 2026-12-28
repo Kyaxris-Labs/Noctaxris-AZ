@@ -15,6 +15,9 @@ import (
 func (s *Service) mountGraph(mux *http.ServeMux) {
 	for _, p := range []string{"/v1.0", "/beta"} {
 		mux.HandleFunc("GET "+p+"/organization", s.handleGraphOrganization)
+		mux.HandleFunc("GET "+p+"/me", s.handleGraphMe)
+		mux.HandleFunc("GET "+p+"/directoryObjects", s.handleGraphDirectoryObjects)
+		mux.HandleFunc("GET "+p+"/directoryObjects/{id}", s.handleGraphDirectoryObject)
 		mux.HandleFunc("GET "+p+"/users", s.handleGraphUsers)
 		mux.HandleFunc("GET "+p+"/users/{id}", s.handleGraphUser)
 		mux.HandleFunc("PATCH "+p+"/users/{id}", s.handlePatchUser)
@@ -32,6 +35,9 @@ func (s *Service) mountGraph(mux *http.ServeMux) {
 		mux.HandleFunc("DELETE "+p+"/applications/{appId}", s.handleDeleteApp)
 		mux.HandleFunc("GET "+p+"/applications/{appId}/owners", s.handleGraphOwners)
 		mux.HandleFunc("POST "+p+"/applications/{appId}/owners/$ref", s.handleAddOwner)
+		mux.HandleFunc("GET "+p+"/applications/{appId}/ownedObjects", s.handleGraphOwnedObjects)
+		mux.HandleFunc("GET "+p+"/applications/{appId}/passwordCredentials", s.handleGraphPasswordCredentials)
+		mux.HandleFunc("GET "+p+"/applications/{appId}/keyCredentials", s.handleGraphKeyCredentials)
 		mux.HandleFunc("POST "+p+"/applications/{appId}/addPassword", s.handleAddPassword)
 		mux.HandleFunc("POST "+p+"/applications/{appId}/addKey", s.handleAddKey)
 		mux.HandleFunc("GET "+p+"/applications/{appId}/federatedIdentityCredentials", s.handleListFIC)
@@ -41,6 +47,9 @@ func (s *Service) mountGraph(mux *http.ServeMux) {
 		mux.HandleFunc("GET "+p+"/servicePrincipals/{id}", s.handleGraphSP)
 		mux.HandleFunc("GET "+p+"/servicePrincipals/{id}/owners", s.handleGraphOwners)
 		mux.HandleFunc("POST "+p+"/servicePrincipals/{id}/owners/$ref", s.handleAddOwner)
+		mux.HandleFunc("GET "+p+"/servicePrincipals/{id}/ownedObjects", s.handleGraphOwnedObjects)
+		mux.HandleFunc("GET "+p+"/servicePrincipals/{id}/passwordCredentials", s.handleGraphPasswordCredentials)
+		mux.HandleFunc("GET "+p+"/servicePrincipals/{id}/keyCredentials", s.handleGraphKeyCredentials)
 		mux.HandleFunc("GET "+p+"/servicePrincipals/{id}/appRoleAssignedTo", s.handleAppRoleAssignedTo)
 		mux.HandleFunc("POST "+p+"/servicePrincipals/{id}/addPassword", s.handleAddPassword)
 		mux.HandleFunc("POST "+p+"/servicePrincipals/{id}/addKey", s.handleAddKey)
@@ -602,7 +611,7 @@ func (s *Service) handleDirectoryObjectsGetByIDs(w http.ResponseWriter, r *http.
 }
 
 func (s *Service) handleGraphEmptyList(w http.ResponseWriter, r *http.Request) {
-	if !s.requireGraph(w, r) {
+	if !s.requireGraphDirectoryRead(w, r) {
 		return
 	}
 	s.writeOData(w, r, []map[string]any{})
@@ -681,8 +690,8 @@ func (s *Service) handleGraphOrganization(w http.ResponseWriter, r *http.Request
 	tid := s.appTenant()
 	s.writeOData(w, r, []map[string]any{{
 		"id":              tid,
-		"displayName":     config.LabDisplayName(),
-		"verifiedDomains": []map[string]any{{"name": "lab.local", "isDefault": true}},
+		"displayName":     config.OrganizationName(),
+		"verifiedDomains": []map[string]any{{"name": config.OrganizationDomain(), "isDefault": true, "type": "Managed"}},
 	}})
 }
 
@@ -733,7 +742,7 @@ func (s *Service) handleGraphUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleGraphGroups(w http.ResponseWriter, r *http.Request) {
-	if !s.requireGraph(w, r) {
+	if !s.requireGraphDirectoryRead(w, r) {
 		return
 	}
 	groups, err := s.Store.ListDirectoryGroups(s.appTenant())
@@ -749,7 +758,7 @@ func (s *Service) handleGraphGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleGraphGroup(w http.ResponseWriter, r *http.Request) {
-	if !s.requireGraph(w, r) {
+	if !s.requireGraphDirectoryRead(w, r) {
 		return
 	}
 	g, ok, err := s.Store.GetDirectoryGroup(r.PathValue("id"))

@@ -37,6 +37,22 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+base, h.listAccountsAtResourceGroup)
 	mux.HandleFunc("GET /subscriptions/{sub}/providers/Microsoft.DocumentDB/databaseAccounts", h.listAccountsAtSubscription)
 	mux.HandleFunc("POST "+base+"/{name}/listKeys", h.listKeys)
+	mux.HandleFunc("GET "+base+"/{name}/readonlykeys", h.listReadOnlyKeys)
+	mux.HandleFunc("POST "+base+"/{name}/readonlykeys", h.listReadOnlyKeys)
+	mux.HandleFunc("GET "+base+"/{name}/readonlyKeys", h.listReadOnlyKeys)
+	mux.HandleFunc("POST "+base+"/{name}/readonlyKeys", h.listReadOnlyKeys)
+	mux.HandleFunc("GET "+base+"/{name}/readOnlyKeys", h.listReadOnlyKeys)
+	mux.HandleFunc("POST "+base+"/{name}/readOnlyKeys", h.listReadOnlyKeys)
+	mux.HandleFunc("GET "+base+"/{name}/listReadOnlyKeys", h.listReadOnlyKeys)
+	mux.HandleFunc("POST "+base+"/{name}/listReadOnlyKeys", h.listReadOnlyKeys)
+	mux.HandleFunc("GET "+base+"/{name}/listReadonlyKeys", h.listReadOnlyKeys)
+	mux.HandleFunc("POST "+base+"/{name}/listReadonlyKeys", h.listReadOnlyKeys)
+	mux.HandleFunc("GET "+base+"/{name}/listConnectionStrings", h.listConnectionStrings)
+	mux.HandleFunc("POST "+base+"/{name}/listConnectionStrings", h.listConnectionStrings)
+	mux.HandleFunc("GET "+base+"/{name}/connectionStrings", h.listConnectionStrings)
+	mux.HandleFunc("POST "+base+"/{name}/connectionStrings", h.listConnectionStrings)
+	mux.HandleFunc("GET "+base+"/{name}/connectionString", h.listConnectionStrings)
+	mux.HandleFunc("POST "+base+"/{name}/connectionString", h.listConnectionStrings)
 	mux.HandleFunc("GET "+base+"/{name}/sqlDatabases/{db}", h.armGetSQLDatabase)
 	mux.HandleFunc("GET "+base+"/{name}/sqlDatabases/{db}/containers/{coll}", h.armGetSQLContainer)
 	mux.HandleFunc("PUT "+base+"/{name}/sqlRoleAssignments/{roleAssignmentId}", h.putSQLRoleAssignment)
@@ -46,12 +62,16 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /cosmos/{account}/{$}", wrap(h.getDatabaseAccount))
 	mux.HandleFunc("POST /cosmos/{account}/dbs", wrap(h.createDatabase))
 	mux.HandleFunc("POST /cosmos/{account}/dbs/{$}", wrap(h.createDatabase))
+	mux.HandleFunc("GET /cosmos/{account}/dbs", wrap(h.listDatabases))
+	mux.HandleFunc("GET /cosmos/{account}/dbs/{$}", wrap(h.listDatabases))
 	mux.HandleFunc("PUT /cosmos/{account}/dbs/{db}", wrap(h.putDB))
 	mux.HandleFunc("PUT /cosmos/{account}/dbs/{db}/{$}", wrap(h.putDB))
 	mux.HandleFunc("GET /cosmos/{account}/dbs/{db}", wrap(h.getDB))
 	mux.HandleFunc("GET /cosmos/{account}/dbs/{db}/{$}", wrap(h.getDB))
 	mux.HandleFunc("POST /cosmos/{account}/dbs/{db}/colls", wrap(h.createContainer))
 	mux.HandleFunc("POST /cosmos/{account}/dbs/{db}/colls/{$}", wrap(h.createContainer))
+	mux.HandleFunc("GET /cosmos/{account}/dbs/{db}/colls", wrap(h.listContainers))
+	mux.HandleFunc("GET /cosmos/{account}/dbs/{db}/colls/{$}", wrap(h.listContainers))
 	mux.HandleFunc("PUT /cosmos/{account}/dbs/{db}/colls/{coll}", wrap(h.putColl))
 	mux.HandleFunc("PUT /cosmos/{account}/dbs/{db}/colls/{coll}/{$}", wrap(h.putColl))
 	mux.HandleFunc("GET /cosmos/{account}/dbs/{db}/colls/{coll}", wrap(h.getColl))
@@ -145,16 +165,37 @@ func (h *Handler) listAccountsAtSubscription(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"value": value})
 }
 
+func cosmosRequestOrigin(r *http.Request) (scheme, host string) {
+	scheme = "http"
+	if r != nil {
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		if r.Header != nil {
+			if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); proto == "http" || proto == "https" {
+				scheme = strings.ToLower(proto)
+			}
+			if fh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); fh != "" {
+				host = strings.TrimSuffix(fh, "/")
+			}
+		}
+		if host == "" {
+			host = strings.TrimSpace(r.Host)
+		}
+	}
+	return scheme, host
+}
+
+func cosmosDocumentEndpoint(r *http.Request, name string) string {
+	scheme, host := cosmosRequestOrigin(r)
+	if host == "" {
+		return "https://" + name + ".documents.azure.com"
+	}
+	return scheme + "://" + host + "/cosmos/" + name
+}
+
 func cosmosAccountARM(r *http.Request, sub, rg, name, location string) map[string]any {
-	scheme := "http"
-	if r != nil && r.TLS != nil {
-		scheme = "https"
-	}
-	host := "127.0.0.1:4599"
-	if r != nil && strings.TrimSpace(r.Host) != "" {
-		host = strings.TrimSpace(r.Host)
-	}
-	docEndpoint := scheme + "://" + host + "/cosmos/" + name
+	docEndpoint := cosmosDocumentEndpoint(r, name)
 	id := "/subscriptions/" + sub + "/resourceGroups/" + rg + "/providers/Microsoft.DocumentDB/databaseAccounts/" + name
 	locations := []map[string]any{
 		{
@@ -221,7 +262,7 @@ func (h *Handler) listKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sub, rg, name := r.PathValue("sub"), r.PathValue("rg"), r.PathValue("name")
-	_, key, ok, err := h.Store.GetCosmosAccount(sub, rg, name)
+	_, keys, ok, err := h.Store.GetCosmosAccountKeys(sub, rg, name)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
 		return
@@ -231,10 +272,63 @@ func (h *Handler) listKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"primaryMasterKey":           key,
-		"secondaryMasterKey":         key,
-		"primaryReadonlyMasterKey":   key,
-		"secondaryReadonlyMasterKey": key,
+		"primaryMasterKey":           keys.Primary,
+		"secondaryMasterKey":         keys.Secondary,
+		"primaryReadonlyMasterKey":   keys.PrimaryReadOnly,
+		"secondaryReadonlyMasterKey": keys.SecondaryReadOnly,
+	})
+}
+
+func (h *Handler) listReadOnlyKeys(w http.ResponseWriter, r *http.Request) {
+	if !h.require(w, r, actionListKeys) {
+		return
+	}
+	sub, rg, name := r.PathValue("sub"), r.PathValue("rg"), r.PathValue("name")
+	_, keys, ok, err := h.Store.GetCosmosAccountKeys(sub, rg, name)
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	if !ok {
+		azerrors.NotFound(w, "account not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"primaryReadonlyMasterKey":   keys.PrimaryReadOnly,
+		"secondaryReadonlyMasterKey": keys.SecondaryReadOnly,
+	})
+}
+
+func (h *Handler) listConnectionStrings(w http.ResponseWriter, r *http.Request) {
+	if !h.require(w, r, actionListKeys) {
+		return
+	}
+	sub, rg, name := r.PathValue("sub"), r.PathValue("rg"), r.PathValue("name")
+	_, keys, ok, err := h.Store.GetCosmosAccountKeys(sub, rg, name)
+	if err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	if !ok {
+		azerrors.NotFound(w, "account not found")
+		return
+	}
+	endpoint := cosmosDocumentEndpoint(r, name)
+	entry := func(key, description, keyKind string) map[string]any {
+		return map[string]any{
+			"connectionString": "AccountEndpoint=" + endpoint + "/;AccountKey=" + key + ";",
+			"description":      description,
+			"keyKind":          keyKind,
+			"type":             "Sql",
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"connectionStrings": []map[string]any{
+			entry(keys.Primary, "Primary SQL Connection String", "Primary"),
+			entry(keys.Secondary, "Secondary SQL Connection String", "Secondary"),
+			entry(keys.PrimaryReadOnly, "Primary Read-Only SQL Connection String", "PrimaryReadonly"),
+			entry(keys.SecondaryReadOnly, "Secondary Read-Only SQL Connection String", "SecondaryReadonly"),
+		},
 	})
 }
 
@@ -385,15 +479,7 @@ func (h *Handler) getDatabaseAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	account := r.PathValue("account")
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	host := strings.TrimSpace(r.Host)
-	if host == "" {
-		host = "127.0.0.1:4599"
-	}
-	endpoint := scheme + "://" + host + "/cosmos/" + account
+	endpoint := cosmosDocumentEndpoint(r, account)
 	w.Header().Set("x-ms-max-media-storage-usage-mb", "1024")
 	w.Header().Set("x-ms-media-storage-usage-mb", "0")
 	cosmosJSON(w, http.StatusOK, map[string]any{
@@ -419,6 +505,57 @@ func (h *Handler) getDatabaseAccount(w http.ResponseWriter, r *http.Request) {
 			"primaryReadCoefficient":   1,
 			"secondaryReadCoefficient": 1,
 		},
+	})
+}
+
+func (h *Handler) listDatabases(w http.ResponseWriter, r *http.Request) {
+	if !h.authData(w, r, actionItemsRead) {
+		return
+	}
+	account := r.PathValue("account")
+	names, err := h.Store.ListCosmosDatabases(account)
+	if err != nil {
+		cosmosError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return
+	}
+	databases := make([]map[string]any, 0, len(names))
+	for _, name := range names {
+		databases = append(databases, cosmosDatabaseResource(account, name))
+	}
+	cosmosJSON(w, http.StatusOK, map[string]any{
+		"_rid":      cosmosRID(account, "dbs"),
+		"Databases": databases,
+		"_count":    len(databases),
+	})
+}
+
+func (h *Handler) listContainers(w http.ResponseWriter, r *http.Request) {
+	if !h.authData(w, r, actionItemsRead) {
+		return
+	}
+	account, db := r.PathValue("account"), r.PathValue("db")
+	found, err := h.Store.HasCosmosDatabase(account, db)
+	if err != nil {
+		cosmosError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return
+	}
+	if !found {
+		cosmosError(w, http.StatusNotFound, "NotFound", "Database not found")
+		return
+	}
+	records, err := h.Store.ListCosmosContainers(account, db)
+	if err != nil {
+		cosmosError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return
+	}
+	colls := make([]map[string]any, 0, len(records))
+	for _, rec := range records {
+		colls = append(colls, cosmosContainerResource(account, db, rec.Name, rec.PartitionKey))
+	}
+	cosmosJSON(w, http.StatusOK, map[string]any{
+		"_rid":                cosmosRID(account, "dbs", db),
+		"DocumentCollections": colls,
+		"_count":              len(colls),
 	})
 }
 
@@ -713,12 +850,13 @@ func (h *Handler) createOrUpsertDoc(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctype := strings.ToLower(r.Header.Get("Content-Type"))
-	if strings.Contains(ctype, "application/query+json") || strings.EqualFold(r.Header.Get("x-ms-documentdb-isquery"), "true") {
-		h.handleQuery(w, r, raw)
+	if strings.EqualFold(r.Header.Get("x-ms-cosmos-is-query-plan-request"), "true") ||
+		strings.EqualFold(r.Header.Get("x-ms-documentdb-isquery-plan-request"), "true") {
+		h.handleQueryPlan(w, r, raw)
 		return
 	}
-	if strings.EqualFold(r.Header.Get("x-ms-cosmos-is-query-plan-request"), "true") || strings.EqualFold(r.Header.Get("x-ms-documentdb-isquery-plan-request"), "true") {
-		h.handleQueryPlan(w, r, raw)
+	if strings.Contains(ctype, "application/query+json") || strings.EqualFold(r.Header.Get("x-ms-documentdb-isquery"), "true") {
+		h.handleQuery(w, r, raw)
 		return
 	}
 	account, db, coll := r.PathValue("account"), r.PathValue("db"), r.PathValue("coll")
@@ -882,17 +1020,8 @@ func (h *Handler) queryDocs(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query().Get("query")
 	id := r.URL.Query().Get("id")
-	if q != "" {
-		if parsed := parseQueryID(q, nil); parsed != "" {
-			id = parsed
-		} else {
-			// Unsupported WHERE property: return no rows for id-only query support.
-			cosmosJSON(w, http.StatusOK, map[string]any{"Documents": []json.RawMessage{}, "_count": 0})
-			return
-		}
-	}
-	if id == "" && strings.TrimSpace(q) == "" {
-		docs, err := h.Store.ListCosmosItems(r.PathValue("account"), r.PathValue("db"), r.PathValue("coll"))
+	if strings.TrimSpace(q) == "" && id != "" {
+		docs, err := h.Store.QueryCosmosItemsByID(r.PathValue("account"), r.PathValue("db"), r.PathValue("coll"), id)
 		if err != nil {
 			cosmosError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 			return
@@ -900,12 +1029,21 @@ func (h *Handler) queryDocs(w http.ResponseWriter, r *http.Request) {
 		writeCosmosDocuments(w, docs)
 		return
 	}
-	docs, err := h.Store.QueryCosmosItemsByID(r.PathValue("account"), r.PathValue("db"), r.PathValue("coll"), id)
+	rawDocs, err := h.Store.ListCosmosItems(r.PathValue("account"), r.PathValue("db"), r.PathValue("coll"))
 	if err != nil {
 		cosmosError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return
 	}
-	writeCosmosDocuments(w, docs)
+	if strings.TrimSpace(q) == "" {
+		writeCosmosDocuments(w, rawDocs)
+		return
+	}
+	results, err := EvaluateCosmosQuery(rawDocs, q, nil)
+	if err != nil {
+		cosmosJSON(w, http.StatusOK, map[string]any{"Documents": []json.RawMessage{}, "_count": 0})
+		return
+	}
+	writeCosmosDocumentRaw(w, results)
 }
 
 func (h *Handler) handleQuery(w http.ResponseWriter, r *http.Request, raw []byte) {
@@ -914,18 +1052,21 @@ func (h *Handler) handleQuery(w http.ResponseWriter, r *http.Request, raw []byte
 		Parameters []any  `json:"parameters"`
 	}
 	_ = json.Unmarshal(raw, &body)
-	params := queryParamsMap(body.Parameters)
-	id := parseQueryID(body.Query, params)
-	if id == "" {
-		cosmosJSON(w, http.StatusOK, map[string]any{"Documents": []json.RawMessage{}, "_count": 0})
-		return
-	}
-	docs, err := h.Store.QueryCosmosItemsByID(r.PathValue("account"), r.PathValue("db"), r.PathValue("coll"), id)
+	rawDocs, err := h.Store.ListCosmosItems(r.PathValue("account"), r.PathValue("db"), r.PathValue("coll"))
 	if err != nil {
 		cosmosError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return
 	}
-	writeCosmosDocuments(w, docs)
+	if strings.TrimSpace(body.Query) == "" {
+		writeCosmosDocuments(w, rawDocs)
+		return
+	}
+	results, err := EvaluateCosmosQuery(rawDocs, body.Query, body.Parameters)
+	if err != nil {
+		cosmosJSON(w, http.StatusOK, map[string]any{"Documents": []json.RawMessage{}, "_count": 0})
+		return
+	}
+	writeCosmosDocumentRaw(w, results)
 }
 
 func writeCosmosDocuments(w http.ResponseWriter, docs []string) {
@@ -937,6 +1078,13 @@ func writeCosmosDocuments(w http.ResponseWriter, docs []string) {
 		}
 		b, _ := json.Marshal(map[string]any{"raw": d})
 		items = append(items, b)
+	}
+	writeCosmosDocumentRaw(w, items)
+}
+
+func writeCosmosDocumentRaw(w http.ResponseWriter, items []json.RawMessage) {
+	if items == nil {
+		items = []json.RawMessage{}
 	}
 	cosmosJSON(w, http.StatusOK, map[string]any{"Documents": items, "_count": len(items)})
 }
@@ -959,22 +1107,40 @@ func newRequestID() string {
 
 func (h *Handler) authData(w http.ResponseWriter, r *http.Request, action string) bool {
 	account := r.PathValue("account")
-	sub, rg, _, key, exists, err := h.Store.GetCosmosAccountByName(account)
+	sub, rg, _, keys, exists, err := h.Store.GetCosmosAccountKeysByName(account)
 	if err != nil {
 		cosmosError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return false
 	}
+	allKeys := []string{keys.Primary, keys.Secondary, keys.PrimaryReadOnly, keys.SecondaryReadOnly}
+	matchesAnyKey := func(candidate string) bool {
+		for _, k := range allKeys {
+			if k != "" && candidate == k {
+				return true
+			}
+		}
+		return false
+	}
 	if hdr := strings.TrimSpace(r.Header.Get("x-ms-cosmos-account-key")); hdr != "" {
 		// Legacy lab header path: never reveal whether the account name exists.
-		if !exists || hdr != key {
+		if !exists || !matchesAnyKey(hdr) {
 			cosmosError(w, http.StatusUnauthorized, "Unauthorized", "Invalid API key")
 			return false
 		}
 		return true
 	}
 	if sig, ok := masterAuthorization(r); ok {
-		// Standard Cosmos master-key HMAC path.
-		if !exists || !verifyCosmosMasterAuth(account, key, sig, r) {
+		// Standard Cosmos master-key HMAC path (accepts primary, secondary, and read-only keys).
+		valid := false
+		if exists {
+			for _, k := range allKeys {
+				if k != "" && verifyCosmosMasterAuth(account, k, sig, r) {
+					valid = true
+					break
+				}
+			}
+		}
+		if !valid {
 			cosmosError(w, http.StatusUnauthorized, "Unauthorized", "Invalid API key")
 			return false
 		}

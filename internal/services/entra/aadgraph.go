@@ -26,8 +26,8 @@ func (s *Service) handleAADTenantDetails(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"value": []map[string]any{{
 			"objectId":               s.appTenant(),
-			"displayName":            config.LabDisplayName(),
-			"verifiedDomains":        []map[string]any{{"name": "lab.local", "default": true}},
+			"displayName":            config.OrganizationName(),
+			"verifiedDomains":        []map[string]any{{"name": config.OrganizationDomain(), "default": true, "type": "Managed"}},
 			"dirSyncEnabled":         false,
 			"companyLastDirSyncTime": nil,
 		}},

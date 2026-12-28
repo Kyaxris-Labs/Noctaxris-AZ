@@ -9,7 +9,7 @@ Noctaxris-AZ fails closed. Defaults favor a loopback lab on a single laptop.
 | API listen | `127.0.0.1:4599` | Non-loopback without TLS requires `NOCTAXRIS_AZ_ALLOW_NONLOOPBACK_LISTEN=1`. Stock Compose enables `NOCTAXRIS_AZ_TLS_AUTO=1` (HTTPS) |
 | AMQP listen | `127.0.0.1:5671` (AMQPS) and `127.0.0.1:5672` (plaintext) | TLS listener reuses the lab CA; non-loopback requires the same allow opt-in |
 | Compose publish | `127.0.0.1:4599`, `127.0.0.1:5671`, and `127.0.0.1:5672` | Stock Compose publishes all three. Container bind may be `0.0.0.0` with the opt-in above |
-| Public URL | unset (request Host, else loopback rewrite) | `NOCTAXRIS_AZ_PUBLIC_URL` pins OIDC `iss` and `/metadata/endpoints`. When unset, discovery, token endpoints, the lab OIDC issuer, Graph list `@odata.context` and `@odata.nextLink`, and `/metadata/endpoints` follow the request Host. Empty Host rewrites wildcard binds to loopback. Wildcard binds never appear as `0.0.0.0` in issuers. Cloud-hosts mode keeps `https://login.microsoftonline.com`. With TLS auto and no public URL, an IP in the request Host is added to the server certificate for the next handshake. DNS names from that Host are not added. |
+| Public URL | unset (request Host, else loopback rewrite) | `NOCTAXRIS_AZ_PUBLIC_URL` pins OIDC `iss` and `/metadata/endpoints`. When unset, discovery, token endpoints, the lab OIDC issuer, Graph list `@odata.context` and `@odata.nextLink` follow the request Host; `/metadata/endpoints` reflects only IP-literal Hosts (loopback, private, and challenge public addresses), `localhost`, or recognized wildcard lab Hosts (`*.nip.io`, `*.sslip.io`, `*.xip.io`, `*.localtest.me`, `*.lvh.me`) and falls back to the configured/listener origin for arbitrary domains. Empty Host rewrites wildcard binds to loopback. Wildcard binds never appear as `0.0.0.0` in issuers. Cloud-hosts mode keeps `https://login.microsoftonline.com`. With TLS auto and no public URL, an IP in the request Host is added to the server certificate for the next handshake. DNS names from that Host are not added. |
 | Host Docker socket | never mounted | Nested DinD is opt-in only via `docker/compose.engine.yaml` |
 
 ## Nested engine (opt-in)
@@ -112,10 +112,15 @@ non-loopback listen.
   Reader or Data Reader. Event Hubs AMQP send/receive requires the matching
   Event Hubs data roles (`send/action` / `receive/action`) plus a strict
   `https://eventhubs.azure.net` token audience, or a valid SAS rule unless
-  namespace `disableLocalAuth=true`.
+  namespace `disableLocalAuth=true`. Event Grid event-subscription list/get
+  requires `Microsoft.EventGrid/eventSubscriptions/read` at the topic or RG
+  scope; generic Reader wildcard and topic-only read grants do not cover the
+  child extension resource. Event Grid topic `listKeys` requires
+  `Microsoft.EventGrid/topics/listKeys/action` (Owner/Contributor) and Reader
+  and Event Grid Data Sender are denied.
   AcrPull and Container Registry Repository Reader grant Registry V2 pull on
-  `/v2/` and deny push; Container Registry Repository Catalog Lister grants no
-  action while no catalog route exists.
+  `/v2/` and deny push; Container Registry Repository Catalog Lister grants
+  catalog read only; AcrPull alone is denied catalog.
   Dedicated data-plane roles (Storage blob/queue/table, Key Vault, App Config,
   Cosmos, Service Bus HTTP, Event Hubs, Cognitive, Event Grid send) are
   isolated from Owner/Contributor.

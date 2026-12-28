@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/config"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authn"
@@ -55,8 +56,9 @@ func TestManagedIdentityIMDSToken(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &idBody)
 	props, _ := idBody["properties"].(map[string]any)
 	clientID, _ := props["clientId"].(string)
-	if clientID == "" {
-		t.Fatalf("missing clientId: %#v", idBody)
+	principalID, _ := props["principalId"].(string)
+	if clientID == "" || principalID == "" {
+		t.Fatalf("missing identity ids: %#v", idBody)
 	}
 
 	imds := httptest.NewRequest(http.MethodGet,
@@ -83,6 +85,16 @@ func TestManagedIdentityIMDSToken(t *testing.T) {
 	p, err := auth.AuthenticateToken(access)
 	if err != nil || p.ID == "" {
 		t.Fatalf("bearer from imds: %#v %v", p, err)
+	}
+	claims, ok, err := es.VerifyAccessTokenClaims(access, time.Now())
+	if err != nil || !ok {
+		t.Fatalf("verify imds claims: %v", err)
+	}
+	if authn.ClaimString(claims, "oid") != principalID || authn.ClaimString(claims, "sub") != principalID {
+		t.Fatalf("imds oid/sub=%q/%q want %q", claims["oid"], claims["sub"], principalID)
+	}
+	if authn.ClaimString(claims, "appid") != clientID || authn.ClaimString(claims, "azp") != clientID {
+		t.Fatalf("imds appid/azp=%q/%q want %q", claims["appid"], claims["azp"], clientID)
 	}
 
 	bad := httptest.NewRequest(http.MethodGet,

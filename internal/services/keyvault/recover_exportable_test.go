@@ -31,7 +31,7 @@ func TestRecoverSecretHonorsNonExportableCertificate(t *testing.T) {
 	defer srv.Close()
 	auth := func(req *http.Request) { req.Header.Set("Authorization", "Bearer root-token") }
 
-	put, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/certificates/locked",
+	put, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/certificates/locked?api-version=7.4",
 		strings.NewReader(`{"value":"-----BEGIN CERTIFICATE-----\nLAB\n-----END CERTIFICATE-----","policy":{"key_props":{"exportable":true}}}`))
 	auth(put)
 	put.Header.Set("Content-Type", "application/json")
@@ -45,7 +45,7 @@ func TestRecoverSecretHonorsNonExportableCertificate(t *testing.T) {
 	}
 
 	// Later non-exportable policy version blocks secret disclosure.
-	locked, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/certificates/locked",
+	locked, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/certificates/locked?api-version=7.4",
 		strings.NewReader(`{"value":"-----BEGIN CERTIFICATE-----\nLAB2\n-----END CERTIFICATE-----","policy":{"key_props":{"exportable":false}}}`))
 	auth(locked)
 	locked.Header.Set("Content-Type", "application/json")
@@ -58,7 +58,7 @@ func TestRecoverSecretHonorsNonExportableCertificate(t *testing.T) {
 		t.Fatalf("put non-exportable cert %d", lres.StatusCode)
 	}
 
-	get, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/secrets/locked", nil)
+	get, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/secrets/locked?api-version=7.4", nil)
 	auth(get)
 	gres, err := http.DefaultClient.Do(get)
 	if err != nil {
@@ -70,7 +70,7 @@ func TestRecoverSecretHonorsNonExportableCertificate(t *testing.T) {
 		t.Fatalf("GET non-exportable secret %d", gres.StatusCode)
 	}
 
-	del, _ := http.NewRequest(http.MethodDelete, srv.URL+"/keyvault/kv1/secrets/locked", nil)
+	del, _ := http.NewRequest(http.MethodDelete, srv.URL+"/keyvault/kv1/secrets/locked?api-version=7.4", nil)
 	auth(del)
 	dres, err := http.DefaultClient.Do(del)
 	if err != nil {
@@ -81,7 +81,7 @@ func TestRecoverSecretHonorsNonExportableCertificate(t *testing.T) {
 		t.Fatalf("soft-delete %d", dres.StatusCode)
 	}
 
-	rec, _ := http.NewRequest(http.MethodPost, srv.URL+"/keyvault/kv1/deletedsecrets/locked/recover", nil)
+	rec, _ := http.NewRequest(http.MethodPost, srv.URL+"/keyvault/kv1/deletedsecrets/locked/recover?api-version=7.4", nil)
 	auth(rec)
 	rres, err := http.DefaultClient.Do(rec)
 	if err != nil {

@@ -47,6 +47,13 @@ func TestSeedStandaloneSubscriptionIdempotentAndIsolated(t *testing.T) {
 	if strings.EqualFold(first.UserPrincipalName, "lab-admin@lab.local") || strings.Contains(strings.ToLower(first.UserPrincipalName), "lab-admin") {
 		t.Fatalf("user principal %s", first.UserPrincipalName)
 	}
+	displayName, _, _, found, err := st.GetSubscription(first.SubscriptionID)
+	if err != nil || !found {
+		t.Fatalf("subscription lookup found=%v err=%v", found, err)
+	}
+	if strings.Contains(strings.ToLower(displayName), "standalone") || displayName != config.OrganizationName()+" Sandbox" {
+		t.Fatalf("subscription display name %q", displayName)
+	}
 	var hash string
 	if err := st.DB().QueryRow(`SELECT password_hash FROM entra_users WHERE id = ?`, first.UserID).Scan(&hash); err != nil {
 		t.Fatal(err)

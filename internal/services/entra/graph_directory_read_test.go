@@ -79,7 +79,7 @@ func TestDirectoryReadsRequireDirectoryRole(t *testing.T) {
 		if rec.Code != http.StatusForbidden || graphCode(t, rec) != "Authorization_RequestDenied" {
 			t.Fatalf("%s status=%d body=%s", path, rec.Code, rec.Body.String())
 		}
-		if strings.Contains(rec.Body.String(), "lab-admin") || strings.Contains(rec.Body.String(), "Lab App") || strings.Contains(rec.Body.String(), seededLabAdminID) || strings.Contains(rec.Body.String(), `"value"`) {
+		if strings.Contains(rec.Body.String(), "lab-admin") || strings.Contains(rec.Body.String(), "Directory Portal") || strings.Contains(rec.Body.String(), seededLabAdminID) || strings.Contains(rec.Body.String(), `"value"`) {
 			t.Fatalf("%s listed the directory: %s", path, rec.Body.String())
 		}
 	}
@@ -160,7 +160,7 @@ func TestDirectoryReadsRequireDirectoryRole(t *testing.T) {
 		t.Fatalf("own upn %d %s", upn.Code, upn.Body.String())
 	}
 	otherUPN := graphAs(t, mux, user, http.MethodGet, "/v1.0/users/"+url.PathEscape("lab-admin@lab.local"), "")
-	if otherUPN.Code != http.StatusBadRequest || strings.Contains(otherUPN.Body.String(), "Lab Admin") {
+	if otherUPN.Code != http.StatusBadRequest || strings.Contains(otherUPN.Body.String(), "Alex Morgan") {
 		t.Fatalf("other upn %d %s", otherUPN.Code, otherUPN.Body.String())
 	}
 	nonGUIDPrincipal := graphAs(t, mux, authn.Principal{ID: "lab-user@lab.local", Audiences: []string{authn.AudienceGraph}}, http.MethodGet, "/v1.0/users/"+url.PathEscape("lab-user@lab.local"), "")
@@ -300,7 +300,7 @@ func TestGraphAppAndSPReadsRequireRoleOrOwnership(t *testing.T) {
 		!strings.Contains(byIDs.Body.String(), `#microsoft.graph.servicePrincipal`) ||
 		!strings.Contains(byIDs.Body.String(), `#microsoft.graph.user`) ||
 		!strings.Contains(byIDs.Body.String(), `#microsoft.graph.group`) ||
-		!strings.Contains(byIDs.Body.String(), "Lab App") {
+		!strings.Contains(byIDs.Body.String(), "Directory Portal") {
 		t.Fatalf("getByIds %d %s", byIDs.Code, byIDs.Body.String())
 	}
 

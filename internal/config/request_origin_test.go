@@ -47,6 +47,25 @@ func TestRequestOriginFollowsHostUnlessPinned(t *testing.T) {
 	}
 }
 
+func TestRequestOriginUsesValidForwardedHeaders(t *testing.T) {
+	cfg := Config{ListenAddr: "0.0.0.0:4599"}
+	req := httptestRequest("127.0.0.1:4599", false)
+	req.Header.Set("X-Forwarded-Host", "203.0.113.10:32803")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	if got := cfg.RequestOrigin(req); got != "https://203.0.113.10:32803" {
+		t.Fatalf("forwarded origin=%q", got)
+	}
+	req.Header.Set("X-Forwarded-Host", "bad host")
+	if got := OriginFromRequest(req); got != "" {
+		t.Fatalf("invalid forwarded host origin=%q", got)
+	}
+	req.Header.Del("X-Forwarded-Host")
+	req.Header.Set("X-Forwarded-Proto", "gopher")
+	if got := OriginFromRequest(req); got != "http://127.0.0.1:4599" {
+		t.Fatalf("invalid forwarded proto origin=%q", got)
+	}
+}
+
 func TestRewriteLoopbackOrigin(t *testing.T) {
 	raw := "http://127.0.0.1:4599/appconfig/cfg1"
 	req := httptestRequest("203.0.113.10:59991", false)

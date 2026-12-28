@@ -50,7 +50,7 @@ func TestKeyVaultARMSoftDeleteEncryptCert(t *testing.T) {
 		t.Fatalf("get vault %d", gv.StatusCode)
 	}
 
-	putSec, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/secrets/s1",
+	putSec, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/secrets/s1?api-version=7.4",
 		strings.NewReader(`{"value":"secret-a"}`))
 	auth(putSec)
 	putSec.Header.Set("Content-Type", "application/json")
@@ -63,7 +63,7 @@ func TestKeyVaultARMSoftDeleteEncryptCert(t *testing.T) {
 		}
 	}
 
-	del, _ := http.NewRequest(http.MethodDelete, srv.URL+"/keyvault/kv1/secrets/s1", nil)
+	del, _ := http.NewRequest(http.MethodDelete, srv.URL+"/keyvault/kv1/secrets/s1?api-version=7.4", nil)
 	auth(del)
 	dres, err := http.DefaultClient.Do(del)
 	if err != nil {
@@ -74,14 +74,14 @@ func TestKeyVaultARMSoftDeleteEncryptCert(t *testing.T) {
 		b, _ := io.ReadAll(dres.Body)
 		t.Fatalf("delete %d: %s", dres.StatusCode, b)
 	}
-	getGone, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/secrets/s1", nil)
+	getGone, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/secrets/s1?api-version=7.4", nil)
 	auth(getGone)
 	gg, _ := http.DefaultClient.Do(getGone)
 	gg.Body.Close()
 	if gg.StatusCode != http.StatusNotFound {
 		t.Fatalf("gone %d", gg.StatusCode)
 	}
-	rec, _ := http.NewRequest(http.MethodPost, srv.URL+"/keyvault/kv1/deletedsecrets/s1/recover", nil)
+	rec, _ := http.NewRequest(http.MethodPost, srv.URL+"/keyvault/kv1/deletedsecrets/s1/recover?api-version=7.4", nil)
 	auth(rec)
 	rr, err := http.DefaultClient.Do(rec)
 	if err != nil {
@@ -93,7 +93,7 @@ func TestKeyVaultARMSoftDeleteEncryptCert(t *testing.T) {
 		t.Fatalf("recover %d: %s", rr.StatusCode, b)
 	}
 
-	putKey, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/keys/k1", strings.NewReader(`{}`))
+	putKey, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/keys/k1?api-version=7.4", strings.NewReader(`{}`))
 	auth(putKey)
 	putKey.Header.Set("Content-Type", "application/json")
 	pk, err := http.DefaultClient.Do(putKey)
@@ -105,7 +105,7 @@ func TestKeyVaultARMSoftDeleteEncryptCert(t *testing.T) {
 		b, _ := io.ReadAll(pk.Body)
 		t.Fatalf("put key %d: %s", pk.StatusCode, b)
 	}
-	getKey, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/keys/k1", nil)
+	getKey, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/keys/k1?api-version=7.4", nil)
 	auth(getKey)
 	gk, _ := http.DefaultClient.Do(getKey)
 	gk.Body.Close()
@@ -114,7 +114,7 @@ func TestKeyVaultARMSoftDeleteEncryptCert(t *testing.T) {
 	}
 
 	plain := base64.StdEncoding.EncodeToString([]byte("hello-kv"))
-	encReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/keyvault/kv1/keys/k1/encrypt",
+	encReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/keyvault/kv1/keys/k1/encrypt?api-version=7.4",
 		strings.NewReader(`{"value":"`+plain+`","alg":"A256GCM"}`))
 	auth(encReq)
 	encReq.Header.Set("Content-Type", "application/json")
@@ -133,7 +133,7 @@ func TestKeyVaultARMSoftDeleteEncryptCert(t *testing.T) {
 	if err := json.NewDecoder(encRes.Body).Decode(&encOut); err != nil || encOut.Value == "" {
 		t.Fatal(err)
 	}
-	decReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/keyvault/kv1/keys/k1/decrypt",
+	decReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/keyvault/kv1/keys/k1/decrypt?api-version=7.4",
 		strings.NewReader(`{"value":"`+encOut.Value+`"}`))
 	auth(decReq)
 	decReq.Header.Set("Content-Type", "application/json")
@@ -155,7 +155,7 @@ func TestKeyVaultARMSoftDeleteEncryptCert(t *testing.T) {
 		t.Fatalf("plain %q", got)
 	}
 
-	putCert, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/certificates/c1",
+	putCert, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/certificates/c1?api-version=7.4",
 		strings.NewReader(`{"value":"-----BEGIN CERTIFICATE-----\nLAB\n-----END CERTIFICATE-----","policy":{"x":1}}`))
 	auth(putCert)
 	putCert.Header.Set("Content-Type", "application/json")
@@ -168,7 +168,7 @@ func TestKeyVaultARMSoftDeleteEncryptCert(t *testing.T) {
 		b, _ := io.ReadAll(pc.Body)
 		t.Fatalf("put cert %d: %s", pc.StatusCode, b)
 	}
-	getCert, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/certificates/c1", nil)
+	getCert, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/certificates/c1?api-version=7.4", nil)
 	auth(getCert)
 	gc, _ := http.DefaultClient.Do(getCert)
 	gc.Body.Close()
@@ -183,7 +183,7 @@ func TestKeyVaultARMSoftDeleteEncryptCert(t *testing.T) {
 	if mv.StatusCode != http.StatusNotFound {
 		t.Fatalf("missing vault %d", mv.StatusCode)
 	}
-	badEnc, _ := http.NewRequest(http.MethodPost, srv.URL+"/keyvault/kv1/keys/k1/encrypt", strings.NewReader(`{}`))
+	badEnc, _ := http.NewRequest(http.MethodPost, srv.URL+"/keyvault/kv1/keys/k1/encrypt?api-version=7.4", strings.NewReader(`{}`))
 	auth(badEnc)
 	badEnc.Header.Set("Content-Type", "application/json")
 	be, _ := http.DefaultClient.Do(badEnc)

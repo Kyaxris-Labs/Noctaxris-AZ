@@ -1,7 +1,11 @@
 package store
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"strings"
 	"time"
 )
 
@@ -10,10 +14,24 @@ func (s *Store) UpsertEventGridTopic(sub, rg, name, location string) error {
 	if location == "" {
 		location = "eastus"
 	}
-	_, err := s.db.Exec(`
+	var existingSub, existingRG, existingName string
+	err := s.db.QueryRow(`
+SELECT subscription_id, resource_group, name FROM eventgrid_topics
+WHERE subscription_id = ? COLLATE NOCASE AND resource_group = ? COLLATE NOCASE AND name = ? COLLATE NOCASE
+LIMIT 1`, sub, rg, name).Scan(&existingSub, &existingRG, &existingName)
+	if err == nil {
+		_, err = s.db.Exec(`
+UPDATE eventgrid_topics SET location = ?
+WHERE subscription_id = ? AND resource_group = ? AND name = ?`,
+			location, existingSub, existingRG, existingName)
+		return err
+	}
+	if err != sql.ErrNoRows {
+		return err
+	}
+	_, err = s.db.Exec(`
 INSERT INTO eventgrid_topics (subscription_id, resource_group, name, location)
-VALUES (?, ?, ?, ?)
-ON CONFLICT(subscription_id, resource_group, name) DO UPDATE SET location=excluded.location`,
+VALUES (?, ?, ?, ?)`,
 		sub, rg, name, location)
 	return err
 }
@@ -21,7 +39,7 @@ ON CONFLICT(subscription_id, resource_group, name) DO UPDATE SET location=exclud
 // GetEventGridTopicByName loads a topic by name.
 func (s *Store) GetEventGridTopicByName(name string) (sub, rg, location string, ok bool, err error) {
 	err = s.db.QueryRow(`
-SELECT subscription_id, resource_group, location FROM eventgrid_topics WHERE name = ? LIMIT 1`, name).
+SELECT subscription_id, resource_group, location FROM eventgrid_topics WHERE name = ? COLLATE NOCASE LIMIT 1`, name).
 		Scan(&sub, &rg, &location)
 	if err == sql.ErrNoRows {
 		return "", "", "", false, nil
@@ -37,11 +55,23 @@ func (s *Store) UpsertEventGridSubscription(topic, name, destURL, filterJSON str
 	if filterJSON == "" {
 		filterJSON = "{}"
 	}
-	_, err := s.db.Exec(`
+	var existingTopic, existingName string
+	err := s.db.QueryRow(`
+SELECT topic, name FROM eventgrid_subscriptions
+WHERE topic = ? COLLATE NOCASE AND name = ? COLLATE NOCASE LIMIT 1`, topic, name).
+		Scan(&existingTopic, &existingName)
+	if err == nil {
+		_, err = s.db.Exec(`
+UPDATE eventgrid_subscriptions SET destination_url = ?, filter_json = ?
+WHERE topic = ? AND name = ?`, destURL, filterJSON, existingTopic, existingName)
+		return err
+	}
+	if err != sql.ErrNoRows {
+		return err
+	}
+	_, err = s.db.Exec(`
 INSERT INTO eventgrid_subscriptions (topic, name, destination_url, filter_json)
-VALUES (?, ?, ?, ?)
-ON CONFLICT(topic, name) DO UPDATE SET destination_url=excluded.destination_url, filter_json=excluded.filter_json`,
-		topic, name, destURL, filterJSON)
+VALUES (?, ?, ?, ?)`, topic, name, destURL, filterJSON)
 	return err
 }
 
@@ -50,7 +80,7 @@ func (s *Store) ListEventGridSubscriptions(topic string) ([]struct {
 	Name, DestinationURL, FilterJSON string
 }, error) {
 	rows, err := s.db.Query(`
-SELECT name, destination_url, filter_json FROM eventgrid_subscriptions WHERE topic = ?`, topic)
+SELECT name, destination_url, filter_json FROM eventgrid_subscriptions WHERE topic = ? COLLATE NOCASE ORDER BY name`, topic)
 	if err != nil {
 		return nil, err
 	}
@@ -80,4 +110,18 @@ func (s *Store) InsertEventGridEvent(topic, bodyJSON string, delivered bool) err
 INSERT INTO eventgrid_events (topic, body_json, delivered, inserted_at)
 VALUES (?, ?, ?, ?)`, topic, bodyJSON, d, time.Now().UTC().Format(time.RFC3339))
 	return err
+}
+
+// EventGridTopicKeys returns stable generated access keys for a topic scoped
+// by subscription, resource group, and name (case-insensitively).
+func (s *Store) EventGridTopicKeys(sub, rg, name string) (key1, key2 string) {
+	seed := strings.ToLower(strings.TrimSpace(sub)) + "/" +
+		strings.ToLower(strings.TrimSpace(rg)) + "/" +
+		strings.ToLower(strings.TrimSpace(name))
+	derive := func(slot string) string {
+		mac := hmac.New(sha256.New, s.master[:])
+		_, _ = mac.Write([]byte("eventgrid-topic:" + seed + ":" + slot))
+		return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	}
+	return derive("key1"), derive("key2")
 }

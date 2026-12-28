@@ -12,6 +12,7 @@ import (
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authn"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/kernel/authz"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/store"
+	"github.com/google/uuid"
 )
 
 // Service serves Microsoft.Authorization role assignment ARM APIs.
@@ -219,12 +220,25 @@ func (s *Service) listRoleAssignments(w http.ResponseWriter, r *http.Request, sc
 	writeJSON(w, http.StatusOK, map[string]any{"value": value})
 }
 
+func validRoleAssignmentName(name string) bool {
+	name = strings.TrimSpace(name)
+	if len(name) != 36 || strings.Count(name, "-") != 4 {
+		return false
+	}
+	_, err := uuid.Parse(name)
+	return err == nil
+}
+
 func (s *Service) putRoleAssignment(w http.ResponseWriter, r *http.Request, scope, id, name string) {
 	if !requireAPIVersion(w, r) {
 		return
 	}
 	p, ok := s.require(w, r, "Microsoft.Authorization/roleAssignments/write", scope)
 	if !ok {
+		return
+	}
+	if !validRoleAssignmentName(name) {
+		azerrors.WriteARM(w, http.StatusBadRequest, "InvalidRoleAssignmentName", "The role assignment name must be a valid GUID.")
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -252,6 +266,14 @@ func (s *Service) putRoleAssignment(w http.ResponseWriter, r *http.Request, scop
 	principalType := strings.TrimSpace(req.Properties.PrincipalType)
 	if principalType == "" {
 		principalType = "ServicePrincipal"
+	}
+	if kind, found, err := s.Store.LookupPrincipalKind(principalID); err != nil {
+		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	} else if found && !strings.EqualFold(principalType, kind) {
+		azerrors.WriteARM(w, http.StatusBadRequest, "InvalidPrincipalType",
+			"The principal type '"+principalType+"' does not match the directory object type '"+kind+"' for principal '"+principalID+"'.")
+		return
 	}
 	if !p.IsRoot {
 		allowed, allowedRoles, restricted, err := s.Store.RoleAssignmentAllowlistWithRoles(p.ID, store.RoleAssignmentAllowlistKeyVault)
@@ -286,6 +308,10 @@ func (s *Service) getRoleAssignment(w http.ResponseWriter, r *http.Request, scop
 	if _, ok := s.require(w, r, "Microsoft.Authorization/roleAssignments/read", scope); !ok {
 		return
 	}
+	if !validRoleAssignmentName(name) {
+		azerrors.WriteARM(w, http.StatusBadRequest, "InvalidRoleAssignmentName", "The role assignment name must be a valid GUID.")
+		return
+	}
 	a, ok, err := s.Store.GetRoleAssignment(id)
 	if err != nil {
 		azerrors.WriteARM(w, http.StatusInternalServerError, "InternalServerError", err.Error())
@@ -304,6 +330,10 @@ func (s *Service) deleteRoleAssignment(w http.ResponseWriter, r *http.Request, s
 	}
 	p, ok := s.require(w, r, "Microsoft.Authorization/roleAssignments/delete", scope)
 	if !ok {
+		return
+	}
+	if !validRoleAssignmentName(name) {
+		azerrors.WriteARM(w, http.StatusBadRequest, "InvalidRoleAssignmentName", "The role assignment name must be a valid GUID.")
 		return
 	}
 	if !p.IsRoot {

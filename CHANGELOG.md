@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 1.8.1
+
+Patch after 1.8.0: protocol and fidelity fixes from the post-release audit across Storage, Cosmos DB, Service Bus, Event Hubs metadata, Event Grid, ACR, Key Vault, Graph/Entra, RBAC/ARM and server metadata.
+
+- Storage: persisted blob/container/queue Creation-Time/Last-Modified, `x-ms-server-encrypted: true` and XML `ServerEncrypted` true, metadata/tags `comp=metadata`/`comp=tags`, origin-aware XML `ServiceEndpoint` without internal listener leaks, SAS permission denial mapped to 403 `AuthorizationPermissionMismatch` while tampered/expired SAS stays `AuthenticationFailed`, standard container-properties XML with SAS, and distinct stable `key1`/`key2` account keys.
+- Cosmos DB: SDK discovery feeds (`GET /dbs`, `GET /dbs/{db}/colls`), expanded SQL query filters/parameters/projections/aggregates including `SELECT VALUE COUNT(1)`, distinct stable master/read-only keys, `/readonlykeys` and `/listConnectionStrings` parity, and all key values accepted for master HMAC and legacy account-key auth.
+- Service Bus: per-entity (per-queue) monotonic sequence numbers starting at 1 with persistent counters, and AMQP auth failures surfaced as `amqp:unauthorized-access` for invalid/expired/cross-entity keys while missing authorized entities remain `amqp:not-found` with `MessagingEntityNotFound`.
+- Key Vault: required `api-version` validation, dereferenceable path-style IDs with forwarded-host support, no internal listener leaks in IDs or `WWW-Authenticate`, and realistic invalid-audience errors.
+- Graph/Entra: neutral organization and group fixtures with optional `NOCTAXRIS_AZ_ORGANIZATION` override, delegated-user checks for `/me`, permission-gated `directoryObjects` and group reads, ownership listings and stored credential metadata for applications/service principals, plus exact FIC subject matching.
+- Directory/IMDS: standalone seeded subscriptions and users use neutral organization-derived display names instead of internal seed slugs; managed-identity IMDS tokens now set `appid`/`azp` to the identity client id while `oid`/`sub` remain the principal object id.
+- Request origin: `X-Forwarded-Host`/`X-Forwarded-Proto` are honored for advertised issuer/discovery and Table OData URLs when valid, avoiding backend listen-port leaks behind a same-origin proxy.
+- RBAC/ARM: case-insensitive scope/resource lookups, realistic 403/404 responses for unauthorized or missing subscription collections, built-in role permissions metadata, GUID assignment-name and principal-type validation, and existing constrained-assignment allowlist behavior preserved.
+- Event Grid: sanitized destination validation errors, child `eventSubscriptions/read` authorization for listing subscriptions, `listKeys` and SAS-key publish routes, case-insensitive scope/topic lookup, and tighter loopback egress matching.
+- ACR: real metadata timestamps, caller-aware changeable attributes and signature-derived `signed`, and normalized `*.azurecr.io` / `nip.io` registry host handling across ping, OAuth, catalog, tags, manifests and blobs.
+- Server metadata: restricted `/metadata/endpoints` host reflection to valid IPs, localhost and recognized wildcard lab hosts, with sanitized CA error text.
+
 ## 1.8.0
 
 Minor after 1.7.0: standard Azure protocol compatibility for Azure CLI, PowerShell, Registry V2/OCI tooling and official Python SDKs; real AMQP 1.0 Service Bus and Event Hubs support with AMQPS; hardened token, federation, and directory defaults; Event Grid, Key Vault, ACR and ARM management parity. Docker Hub: `kyaxris/noctaxris-az` (`1.8.0`, `1.8`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).

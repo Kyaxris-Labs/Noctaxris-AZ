@@ -272,6 +272,52 @@ func TestServiceBusSASScopeRightsAndClaims(t *testing.T) {
 	}
 }
 
+func TestServiceBusAuthFailuresMapToUnauthorizedAndMissingEntityNotFound(t *testing.T) {
+	st := openSBTestStore(t)
+	backend := NewServiceBusBackend(st)
+	now := time.Now().UTC()
+	rootKey, ok, err := st.GetSBNamespaceKey("ns1")
+	if err != nil || !ok {
+		t.Fatalf("root key %v %v", ok, err)
+	}
+
+	// Invalid, expired, and cross-entity tokens report amqp:unauthorized-access,
+	// never the generic amqp:client-error condition.
+	failures := map[string]struct {
+		token string
+		aud   string
+	}{
+		"bad key":       {authn.SignServiceBusSAS("not-the-key", "RootManageSharedAccessKey", "sb://ns1.servicebus.windows.net/", now.Add(time.Hour)), "sb://ns1.servicebus.windows.net/orders"},
+		"old key":       {authn.SignServiceBusSAS(rootKey, "RootManageSharedAccessKey", "sb://ns1.servicebus.windows.net/", now.Add(-time.Hour)), "sb://ns1.servicebus.windows.net/orders"},
+		"cross entity":  {authn.SignServiceBusSAS(rootKey, "RootManageSharedAccessKey", "sb://ns1.servicebus.windows.net/orders", now.Add(time.Hour)), "sb://ns1.servicebus.windows.net/other"},
+		"malformed sas": {"SharedAccessSignature sr=x", "sb://ns1.servicebus.windows.net/orders"},
+	}
+	for name, tc := range failures {
+		conn := newSBAuthTestConn(backend, st, t)
+		res := putTokenSAS(conn, backend, tc.token, tc.aud)
+		if res.StatusCode != 401 {
+			t.Fatalf("%s: status=%d want 401", name, res.StatusCode)
+		}
+		if res.ErrorCondition != "amqp:unauthorized-access" {
+			t.Fatalf("%s: ErrorCondition=%q want amqp:unauthorized-access", name, res.ErrorCondition)
+		}
+		if !strings.Contains(strings.ToLower(res.Description), "cbs put token failed") {
+			t.Fatalf("%s: description=%q", name, res.Description)
+		}
+	}
+
+	// Authorized attach to a missing entity still returns MessagingEntityNotFound.
+	conn := newSBAuthTestConn(backend, st, t)
+	rootTok := authn.SignServiceBusSAS(rootKey, "RootManageSharedAccessKey", "sb://ns1.servicebus.windows.net/", now.Add(time.Hour))
+	if res := putTokenSAS(conn, backend, rootTok, "sb://ns1.servicebus.windows.net/ghost"); res.StatusCode != 200 {
+		t.Fatalf("ghost put-token %+v", res)
+	}
+	if _, aerr := backend.Attach(conn, AttachRequest{PeerRole: false, Target: Terminus{Address: "amqps://ns1.servicebus.windows.net/ghost"}}); aerr == nil ||
+		aerr.Condition != "amqp:not-found" || !strings.Contains(aerr.Description, "MessagingEntityNotFound") {
+		t.Fatalf("missing entity attach error %#v", aerr)
+	}
+}
+
 func TestServiceBusBackendMessageLifecycle(t *testing.T) {
 	st := openSBTestStore(t)
 	backend := NewServiceBusBackend(st)

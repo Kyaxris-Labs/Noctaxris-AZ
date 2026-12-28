@@ -71,11 +71,29 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE role_assignment_target_allowlist_writers ADD COLUMN roles_restricted INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE role_assignment_target_allowlist_writers ADD COLUMN allowed_role_definition_ids_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE eventhubs_namespaces ADD COLUMN properties_json TEXT NOT NULL DEFAULT '{}'`)
+	_, _ = s.db.Exec(`ALTER TABLE acr_blobs ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE acr_manifests ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE acr_manifests ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE eventhubs_hubs ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE eventhubs_hubs ADD COLUMN properties_json TEXT NOT NULL DEFAULT '{}'`)
 	_, _ = s.db.Exec(`ALTER TABLE eventhubs_consumer_groups ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE eventhubs_consumer_groups ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE eventhubs_consumer_groups ADD COLUMN properties_json TEXT NOT NULL DEFAULT '{}'`)
+	_, _ = s.db.Exec(`ALTER TABLE storage_accounts ADD COLUMN account_key2_sealed BLOB`)
+	_, _ = s.db.Exec(`ALTER TABLE blob_containers ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE blob_containers ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE blobs ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE blobs ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE blobs ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'`)
+	_, _ = s.db.Exec(`ALTER TABLE blobs ADD COLUMN tags_json TEXT NOT NULL DEFAULT '{}'`)
+	_, _ = s.db.Exec(`ALTER TABLE storage_queues ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE storage_queues ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE cosmos_accounts ADD COLUMN secondary_key_sealed BLOB`)
+	_, _ = s.db.Exec(`ALTER TABLE cosmos_accounts ADD COLUMN primary_readonly_key_sealed BLOB`)
+	_, _ = s.db.Exec(`ALTER TABLE cosmos_accounts ADD COLUMN secondary_readonly_key_sealed BLOB`)
+	if _, err := s.db.Exec(`ALTER TABLE servicebus_messages ADD COLUMN sequence_number INTEGER NOT NULL DEFAULT 0`); err == nil {
+		s.backfillSBMessageSequences()
+	}
 	if _, err := s.db.Exec(`ALTER TABLE eventhubs_messages ADD COLUMN sequence_number INTEGER NOT NULL DEFAULT 0`); err == nil {
 		s.backfillEventHubMessageSequences()
 	}
@@ -83,9 +101,20 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE eventhubs_messages ADD COLUMN raw_message BLOB`)
 	_, _ = s.db.Exec(`UPDATE eventhubs_messages SET offset = CAST(sequence_number AS TEXT) WHERE offset = ''`)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, _ = s.db.Exec(`UPDATE acr_blobs SET created_at = ? WHERE created_at = ''`, now)
+	_, _ = s.db.Exec(`UPDATE acr_manifests SET created_at = ? WHERE created_at = ''`, now)
+	_, _ = s.db.Exec(`UPDATE acr_manifests SET updated_at = created_at WHERE updated_at = ''`)
 	_, _ = s.db.Exec(`UPDATE eventhubs_hubs SET created_at = ? WHERE created_at = ''`, now)
 	_, _ = s.db.Exec(`UPDATE eventhubs_consumer_groups SET created_at = ? WHERE created_at = ''`, now)
 	_, _ = s.db.Exec(`UPDATE eventhubs_consumer_groups SET updated_at = created_at WHERE updated_at = ''`)
+	// Backfill stable Storage timestamps for rows created before timestamps were stored.
+	stamp := time.Now().UTC().Format(time.RFC3339)
+	_, _ = s.db.Exec(`UPDATE blob_containers SET created_at = ?, updated_at = ? WHERE created_at = ''`, stamp, stamp)
+	_, _ = s.db.Exec(`UPDATE blob_containers SET updated_at = created_at WHERE updated_at = ''`)
+	_, _ = s.db.Exec(`UPDATE blobs SET created_at = ?, updated_at = ? WHERE created_at = ''`, stamp, stamp)
+	_, _ = s.db.Exec(`UPDATE blobs SET updated_at = created_at WHERE updated_at = ''`)
+	_, _ = s.db.Exec(`UPDATE storage_queues SET created_at = ?, updated_at = ? WHERE created_at = ''`, stamp, stamp)
+	_, _ = s.db.Exec(`UPDATE storage_queues SET updated_at = created_at WHERE updated_at = ''`)
 	var n int
 	if err := s.db.QueryRow(`SELECT COUNT(1) FROM schema_version`).Scan(&n); err != nil {
 		return err

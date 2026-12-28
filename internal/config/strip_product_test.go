@@ -4,6 +4,7 @@ import "testing"
 
 func TestStripProductHelpersDefaultAndOn(t *testing.T) {
 	t.Setenv(EnvStripProduct, "")
+	t.Setenv(EnvOrganization, "")
 	if StripProductEnabled() {
 		t.Fatal("default off")
 	}
@@ -13,14 +14,14 @@ func TestStripProductHelpersDefaultAndOn(t *testing.T) {
 	if OIDCLabPathPrefix() != productOpsPathPrefix+"/oidc-lab" {
 		t.Fatalf("default oidc-lab %s", OIDCLabPathPrefix())
 	}
-	if LabDisplayName() != productLabDisplay {
-		t.Fatalf("display %q", LabDisplayName())
+	if LabDisplayName() != "Contoso" || OrganizationName() != "Contoso" || OrganizationDomain() != "contoso.onmicrosoft.com" {
+		t.Fatalf("display %q org %q domain %q", LabDisplayName(), OrganizationName(), OrganizationDomain())
 	}
 	if LabCACommonName() != productLabCACN || LabCAOrganization() != productLabCAOrg {
 		t.Fatalf("ca %q / %q", LabCACommonName(), LabCAOrganization())
 	}
 	cfg := Config{}
-	if cfg.OpsPathPrefix() != productOpsPathPrefix || cfg.LabDisplayName() != productLabDisplay {
+	if cfg.OpsPathPrefix() != productOpsPathPrefix || cfg.LabDisplayName() != "Contoso" {
 		t.Fatalf("cfg default %+v", cfg)
 	}
 
@@ -37,7 +38,7 @@ func TestStripProductHelpersDefaultAndOn(t *testing.T) {
 	if got := OIDCLabPathPrefixes(); len(got) != 2 || got[0] != productOpsPathPrefix+"/oidc-lab" || got[1] != labOpsPathPrefix+"/oidc-lab" {
 		t.Fatalf("both prefixes %v", got)
 	}
-	if LabDisplayName() != stripLabDisplay {
+	if LabDisplayName() != "Contoso" {
 		t.Fatalf("strip display %q", LabDisplayName())
 	}
 	if LabCACommonName() != stripLabCACN || LabCAOrganization() != stripLabCAOrg {
@@ -48,7 +49,7 @@ func TestStripProductHelpersDefaultAndOn(t *testing.T) {
 		cfg.ReadyPath() != labOpsPathPrefix+"/ready" ||
 		cfg.VersionPath() != labOpsPathPrefix+"/version" ||
 		cfg.OIDCLabPathPrefix() != labOpsPathPrefix+"/oidc-lab" ||
-		cfg.LabDisplayName() != stripLabDisplay {
+		cfg.LabDisplayName() != "Contoso" {
 		t.Fatalf("cfg strip %+v paths %s %s %s %s", cfg, cfg.HealthPath(), cfg.ReadyPath(), cfg.VersionPath(), cfg.OIDCLabPathPrefix())
 	}
 
@@ -67,13 +68,34 @@ func TestLoadFromEnvStripProduct(t *testing.T) {
 	t.Setenv("NOCTAXRIS_AZ_ROOT_ACCESS_TOKEN", "tok")
 	t.Setenv("NOCTAXRIS_AZ_DOCKER_HOST", "")
 	t.Setenv(EnvStripProduct, "")
+	t.Setenv(EnvOrganization, "Northbeam Systems")
 	cfg, err := LoadFromEnv()
 	if err != nil || cfg.StripProduct {
 		t.Fatalf("default strip: %+v %v", cfg, err)
+	}
+	if cfg.Organization != "Northbeam Systems" || cfg.OrganizationName() != "Northbeam Systems" || cfg.OrganizationDomain() != "northbeamsystems.onmicrosoft.com" {
+		t.Fatalf("organization: %+v display=%q domain=%q", cfg, cfg.OrganizationName(), cfg.OrganizationDomain())
 	}
 	t.Setenv(EnvStripProduct, "1")
 	cfg, err = LoadFromEnv()
 	if err != nil || !cfg.StripProduct {
 		t.Fatalf("strip on: %+v %v", cfg, err)
+	}
+}
+
+func TestOrganizationNameNormalization(t *testing.T) {
+	t.Setenv(EnvOrganization, "  Northwind   Logistics \n")
+	if got := OrganizationName(); got != "Northwind   Logistics" {
+		t.Fatalf("organization name %q", got)
+	}
+	if got := OrganizationDomain(); got != "northwindlogistics.onmicrosoft.com" {
+		t.Fatalf("domain %q", got)
+	}
+	t.Setenv(EnvOrganization, "---")
+	if got := OrganizationName(); got != "---" {
+		t.Fatalf("symbols display %q", got)
+	}
+	if got := OrganizationDomain(); got != "contoso.onmicrosoft.com" {
+		t.Fatalf("symbols domain fallback %q", got)
 	}
 }

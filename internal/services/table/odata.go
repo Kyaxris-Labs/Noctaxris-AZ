@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/config"
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/store"
 )
 
@@ -127,11 +128,10 @@ func standardRequestScheme(r *http.Request) string {
 }
 
 func odataServiceBase(r *http.Request, account string) string {
-	host := "127.0.0.1:4599"
-	if r != nil && strings.TrimSpace(r.Host) != "" {
-		host = strings.TrimSpace(r.Host)
+	if origin := config.OriginFromRequest(r); origin != "" {
+		return origin + "/table/" + account
 	}
-	return standardRequestScheme(r) + "://" + host + "/table/" + account
+	return "https://" + account + ".table.core.windows.net"
 }
 
 func newTableRequestID() string {

@@ -160,7 +160,7 @@ func (s *Server) handleCA(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
-			azerrors.WriteARM(w, http.StatusNotFound, "ResourceNotFound", "lab CA not generated; set NOCTAXRIS_AZ_TLS_AUTO=1 or NOCTAXRIS_AZ_CLOUD_HOSTS=1")
+			azerrors.WriteARM(w, http.StatusNotFound, "ResourceNotFound", "lab CA not generated; enable TLS auto or cloud-hosts mode")
 			return
 		}
 	}
@@ -180,7 +180,7 @@ func (s *Server) handleMetadataEndpoints(w http.ResponseWriter, r *http.Request)
 		azerrors.BadRequest(w, "method not allowed")
 		return
 	}
-	base := s.cfg.RequestOrigin(r)
+	base := s.metadataRequestOrigin(r)
 	rm := base
 	if s.cfg.PinPublicOrigin() {
 		base = s.cfg.PublicBase()
@@ -212,6 +212,54 @@ func (s *Server) handleMetadataEndpoints(w http.ResponseWriter, r *http.Request)
 			"storage":                             "core.windows.net",
 		},
 	})
+}
+
+func (s *Server) metadataRequestOrigin(r *http.Request) string {
+	if s.cfg.PinPublicOrigin() {
+		return s.cfg.PublicBase()
+	}
+	if metadataHostAllowed(r) {
+		if origin := config.OriginFromRequest(r); origin != "" {
+			return origin
+		}
+	}
+	return s.cfg.PublicBase()
+}
+
+// metadataHostAllowed limits /metadata/endpoints host reflection to IP
+// literals, localhost, and recognized wildcard DNS hosts used by lab
+// environments. Arbitrary domains fall back to the configured/listener origin.
+func metadataHostAllowed(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	raw := strings.TrimSpace(r.Host)
+	if raw == "" {
+		return false
+	}
+	host := raw
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	// IP literals cover loopback, private lab IPs, and public challenge IPs;
+	// none of these can be used to reflect an arbitrary domain into responses.
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	for _, suffix := range []string{".nip.io", ".sslip.io", ".xip.io", ".localtest.me", ".lvh.me"} {
+		if strings.HasSuffix(host, suffix) && len(host) > len(suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeJSONMeta(w http.ResponseWriter, code int, v any) {

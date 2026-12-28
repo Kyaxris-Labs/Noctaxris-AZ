@@ -57,7 +57,7 @@ func (s *Service) getProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	subID := r.PathValue("subscriptionId")
 	namespace := strings.TrimSpace(r.PathValue("namespace"))
-	if _, ok := s.require(w, r, "Microsoft.Resources/providers/read", "/subscriptions/"+subID); !ok {
+	if _, ok := s.requireExistingSubscription(w, r, "Microsoft.Resources/providers/read", subID); !ok {
 		return
 	}
 	for _, known := range builtinProviderNamespaces {
@@ -80,7 +80,7 @@ func (s *Service) registerProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	subID := r.PathValue("subscriptionId")
 	namespace := strings.TrimSpace(r.PathValue("namespace"))
-	if _, ok := s.require(w, r, "Microsoft.Resources/providers/register/action", "/subscriptions/"+subID); !ok {
+	if _, ok := s.requireExistingSubscription(w, r, "Microsoft.Resources/providers/register/action", subID); !ok {
 		return
 	}
 	for _, known := range builtinProviderNamespaces {

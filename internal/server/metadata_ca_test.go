@@ -83,6 +83,96 @@ func TestMetadataEndpointsAnonymousAndPublicURL(t *testing.T) {
 	}
 }
 
+func TestMetadataEndpointsRejectUntrustedHostAndAllowLabHosts(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "secrets", "master.key")
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mk, err := store.LoadOrCreateMasterKey(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "data"), mk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.EnsureRoot(config.DefaultTenantID, config.DefaultSubscriptionID, "root"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		ListenAddr:      "0.0.0.0:4599",
+		DataRoot:        filepath.Join(dir, "data"),
+		MasterKeyPath:   keyPath,
+		RootClientID:    "root",
+		RootAccessToken: "tok",
+		TenantID:        config.DefaultTenantID,
+		SubscriptionID:  config.DefaultSubscriptionID,
+	}
+	h := server.New(cfg, st, nil).Handler()
+	getMeta := func(host string, tlsOn bool) (string, map[string]any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/metadata/endpoints", nil)
+		req.Host = host
+		if tlsOn {
+			req.TLS = &tls.ConnectionState{}
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("metadata host=%s status=%d body=%s", host, rec.Code, rec.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Body.String(), body
+	}
+
+	raw, body := getMeta("evil.example", false)
+	if strings.Contains(raw, "evil.example") {
+		t.Fatalf("untrusted Host reflected: %s", raw)
+	}
+	authnObj := body["authentication"].(map[string]any)
+	if authnObj["loginEndpoint"] != "http://127.0.0.1:4599/" || body["resourceManager"] != "http://127.0.0.1:4599" {
+		t.Fatalf("fallback origin body=%#v", body)
+	}
+	auds := authnObj["audiences"].([]any)
+	for _, aud := range auds {
+		if strings.Contains(aud.(string), "evil.example") {
+			t.Fatalf("untrusted audience=%v", auds)
+		}
+	}
+
+	raw, body = getMeta("ironvale.127.0.0.1.nip.io:32804", true)
+	if !strings.Contains(raw, "https://ironvale.127.0.0.1.nip.io:32804") {
+		t.Fatalf("lab wildcard host not reflected: %s", raw)
+	}
+	raw, _ = getMeta("ironvale.10.20.30.40.nip.io:4599", false)
+	if !strings.Contains(raw, "http://ironvale.10.20.30.40.nip.io:4599") {
+		t.Fatalf("lab private IP wildcard host not reflected: %s", raw)
+	}
+	raw, _ = getMeta("10.20.30.40:4599", false)
+	if !strings.Contains(raw, "http://10.20.30.40:4599") {
+		t.Fatalf("private IP host not reflected: %s", raw)
+	}
+	raw, _ = getMeta("localhost:4599", false)
+	if !strings.Contains(raw, "http://localhost:4599") {
+		t.Fatalf("localhost host not reflected: %s", raw)
+	}
+
+	cfg.PublicURL = "https://lab.example:8443"
+	pinned := server.New(cfg, st, nil).Handler()
+	req := httptest.NewRequest(http.MethodGet, "/metadata/endpoints", nil)
+	req.Host = "evil.example"
+	rec := httptest.NewRecorder()
+	pinned.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "https://lab.example:8443") || strings.Contains(rec.Body.String(), "evil.example") {
+		t.Fatalf("pinned public URL metadata=%d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestMetadataEndpointsFollowRequestHost(t *testing.T) {
 	dir := t.TempDir()
 	keyPath := filepath.Join(dir, "secrets", "master.key")

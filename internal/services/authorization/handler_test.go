@@ -2,6 +2,7 @@ package authorization_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -16,6 +17,10 @@ import (
 )
 
 const rootToken = "noctaxris-az-test-root-token"
+
+func testRoleAssignmentName(n int) string {
+	return fmt.Sprintf("00000000-0000-4000-8000-%012d", n)
+}
 
 func openStore(t *testing.T) *store.Store {
 	t.Helper()
@@ -62,7 +67,7 @@ func TestRoleAssignmentPut(t *testing.T) {
 	h := withAuth(st, mux)
 
 	sub := config.DefaultSubscriptionID
-	name := "ra-lab-1"
+	name := testRoleAssignmentName(1)
 	path := "/subscriptions/" + sub + "/providers/Microsoft.Authorization/roleAssignments/" + name + "?api-version=2022-04-01"
 	body := `{
 		"properties": {
@@ -122,7 +127,7 @@ func TestRoleAssignmentDeleteWritesActivityLog(t *testing.T) {
 	h := withAuth(st, mux)
 
 	sub := config.DefaultSubscriptionID
-	name := "ra-del-1"
+	name := testRoleAssignmentName(2)
 	path := "/subscriptions/" + sub + "/providers/Microsoft.Authorization/roleAssignments/" + name + "?api-version=2022-04-01"
 	body := `{"properties":{"roleDefinitionId":"` + authz.RoleReader + `","principalId":"sp-del"}}`
 	req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(body))
@@ -185,7 +190,7 @@ func TestRoleAssignmentPutAtResourceScope(t *testing.T) {
 	h := withAuth(st, mux)
 
 	sub := config.DefaultSubscriptionID
-	name := "ra-vault-1"
+	name := testRoleAssignmentName(3)
 	scope := "/subscriptions/" + sub + "/resourceGroups/rg-kv/providers/Microsoft.KeyVault/vaults/lab-vault"
 	path := scope + "/providers/Microsoft.Authorization/roleAssignments/" + name + "?api-version=2022-04-01"
 	body := `{"properties":{"roleDefinitionId":"` + authz.RoleKeyVaultSecretsUser + `","principalId":"sp-vault","principalType":"ServicePrincipal"}}`
@@ -238,7 +243,7 @@ func TestRoleAssignmentPutAtResourceGroup(t *testing.T) {
 	h := withAuth(st, mux)
 
 	sub := config.DefaultSubscriptionID
-	name := "ra-rg-1"
+	name := testRoleAssignmentName(4)
 	path := "/subscriptions/" + sub + "/resourceGroups/rg-lab/providers/Microsoft.Authorization/roleAssignments/" + name + "?api-version=2022-04-01"
 	body := `{"properties":{"roleDefinitionId":"` + authz.RoleContributor + `","principalId":"sp-2","principalType":"User"}}`
 	req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(body))

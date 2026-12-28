@@ -102,7 +102,29 @@ func (s *Service) MintAccessToken(principalID, audience string) (token string, e
 	return s.mintAccessToken(principalID, audience, s.base())
 }
 
+// MintAccessTokenForIdentity issues a token for a managed identity where the
+// client (application) id differs from the service principal object id.
+func (s *Service) MintAccessTokenForIdentity(principalID, clientID, audience string) (token string, expiresIn int, err error) {
+	return s.mintAccessTokenIdentity(principalID, clientID, audience, s.base())
+}
+
 func (s *Service) mintAccessToken(principalID, audience, origin string) (token string, expiresIn int, err error) {
+	oid, appID := s.resolveTokenIdentity(principalID)
+	return s.mintAccessTokenForClaims(oid, appID, audience, origin)
+}
+
+func (s *Service) mintAccessTokenIdentity(principalID, clientID, audience, origin string) (token string, expiresIn int, err error) {
+	oid := strings.TrimSpace(principalID)
+	appID := strings.TrimSpace(clientID)
+	if oid == "" {
+		oid, appID = s.resolveTokenIdentity(principalID)
+	} else if appID == "" {
+		appID = oid
+	}
+	return s.mintAccessTokenForClaims(oid, appID, audience, origin)
+}
+
+func (s *Service) mintAccessTokenForClaims(oid, appID, audience, origin string) (token string, expiresIn int, err error) {
 	kid, priv, err := s.ensureKey()
 	if err != nil {
 		return "", 0, err
@@ -114,7 +136,6 @@ func (s *Service) mintAccessToken(principalID, audience, origin string) (token s
 		origin = s.base()
 	}
 	iss := origin + "/" + s.TenantID + "/v2.0"
-	oid, appID := s.resolveTokenIdentity(principalID)
 	claims := map[string]any{
 		"iss":   iss,
 		"iat":   now.Unix(),

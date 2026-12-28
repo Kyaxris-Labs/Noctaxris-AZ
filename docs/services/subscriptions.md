@@ -46,7 +46,9 @@ ARG `POST /providers/Microsoft.ResourceGraph/resources` evaluates `Microsoft.Res
 
 - Bearer required. Token `aud` must be `https://management.azure.com` or `https://management.core.windows.net` (Graph `aud` is HTTP 403 `InvalidAuthenticationTokenAudience`). Root Bearer skips audience.
 - `GET /subscriptions` evaluates `Microsoft.Resources/subscriptions/read` per row and returns HTTP 200 with only visible subscriptions (possibly empty). No grant is not HTTP 403 on the list route.
-- `GET .../resourceGroups` evaluates `Microsoft.Resources/subscriptions/resourceGroups/read` per group (subscription-scope grants surface every group via scope walk-up; group-scoped Reader sees only that group) and returns HTTP 200 with the filtered list (possibly empty). No grant is not HTTP 403 on the list route.
+- `GET .../resourceGroups` authorizes `Microsoft.Resources/subscriptions/resourceGroups/read` at `/subscriptions/{subscriptionId}`. An authorized existing subscription returns its resource groups (possibly empty). A caller without a subscription-scope grant gets HTTP 403, including a group-scoped Reader. A missing subscription returns HTTP 404 for root or an otherwise authorized caller.
+- All other subscription-scoped collection routes (`/resources`, `/providers`, provider LISTs, resource group get/write/delete) authorize first and then return HTTP 404 `ResourceNotFound` when the subscription does not exist. Unauthorized callers receive HTTP 403 before existence is disclosed.
+- Resource group names, subscription ids, and ARM/RBAC scope paths compare case-insensitively. Role assignments and role definition lookups match resource-group/resource ids regardless of casing.
 - `Microsoft.Resources/subscriptions/read` (get and list filter)
 - `Microsoft.Resources/subscriptions/resourceGroups/read|write`
 - `Microsoft.Resources/tenants/read`
@@ -59,8 +61,8 @@ ARG `POST /providers/Microsoft.ResourceGraph/resources` evaluates `Microsoft.Res
 - List and get subscription display name / state / tenant (list is RBAC-filtered)
 - List tenants (lab tenant from the seeded subscription)
 - List management groups and descendants (direct child groups, plus same-tenant subscriptions under the tenant-root group). Unknown `{id}` returns 404.
-- Upsert and get resource group location
-- List resource groups in a subscription (RBAC-filtered per group)
+- Upsert and get resource group location (case-insensitive names)
+- List resource groups in an authorized existing subscription
 - ARG query over stored `arg_resources` rows (`Resources` and `SecurityResources`; Defender inject writes assessments into `SecurityResources`)
 - Subscription-scope inventory for VMs, Key Vault, Storage, Web sites, ACR, AKS, Logic Apps (role assignment list is [authorization.md](authorization.md))
 - `GET /subscriptions/{subscriptionId}/resources` lists resource groups together with store-backed resource records across services (ARM-shaped `id`, `name`, `type`, `location`)

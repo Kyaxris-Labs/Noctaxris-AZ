@@ -67,7 +67,7 @@ func (s *Service) listTenants(w http.ResponseWriter, r *http.Request) {
 		"value": []map[string]any{{
 			"id":             "/tenants/" + tid,
 			"tenantId":       tid,
-			"displayName":    config.LabDisplayName(),
+			"displayName":    config.OrganizationName(),
 			"tenantCategory": "Home",
 		}},
 	})
@@ -160,7 +160,7 @@ func (s *Service) listEmptyARM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	subID := r.PathValue("subscriptionId")
-	if _, ok := s.require(w, r, "Microsoft.Resources/resources/read", "/subscriptions/"+subID); !ok {
+	if _, ok := s.requireExistingSubscription(w, r, "Microsoft.Resources/resources/read", subID); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"value": []any{}})
@@ -172,7 +172,7 @@ func (s *Service) listSubProvider(armType string) http.HandlerFunc {
 			return
 		}
 		subID := r.PathValue("subscriptionId")
-		if _, ok := s.require(w, r, "Microsoft.Resources/resources/read", "/subscriptions/"+subID); !ok {
+		if _, ok := s.requireExistingSubscription(w, r, "Microsoft.Resources/resources/read", subID); !ok {
 			return
 		}
 		rows, err := s.Store.ListProviderResourcesInSubscription(armType, subID)
@@ -205,7 +205,7 @@ func (s *Service) listStorageAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	subID := r.PathValue("subscriptionId")
-	if _, ok := s.require(w, r, "Microsoft.Storage/storageAccounts/read", "/subscriptions/"+subID); !ok {
+	if _, ok := s.requireExistingSubscription(w, r, "Microsoft.Storage/storageAccounts/read", subID); !ok {
 		return
 	}
 	rows, err := s.Store.ListStorageAccountsInSubscription(subID)
@@ -235,7 +235,7 @@ func (s *Service) listWebSites(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	subID := r.PathValue("subscriptionId")
-	if _, ok := s.require(w, r, "Microsoft.Web/sites/read", "/subscriptions/"+subID); !ok {
+	if _, ok := s.requireExistingSubscription(w, r, "Microsoft.Web/sites/read", subID); !ok {
 		return
 	}
 	web, err := s.Store.ListProviderResourcesInSubscription("Microsoft.Web/sites", subID)

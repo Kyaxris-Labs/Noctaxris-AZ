@@ -76,7 +76,8 @@ WHERE app_id = ? OR object_id = ?`, id, id)
 // Parent scopes are walked by authz.Evaluator.scopeChain; do not use SQL LIKE prefixes
 // (sibling resource group names and LIKE wildcards would otherwise collide).
 func (s *Store) ListRoleAssignmentsForScope(scope string) ([]authz.Assignment, error) {
-	rows, err := s.db.Query(`SELECT id, scope, role_definition_id, principal_id, principal_type FROM role_assignments WHERE scope = ?`, scope)
+	// ARM scopes are case-insensitive (resource group and resource names).
+	rows, err := s.db.Query(`SELECT id, scope, role_definition_id, principal_id, principal_type FROM role_assignments WHERE scope = ? COLLATE NOCASE`, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -98,22 +99,32 @@ func (s *Store) DeleteRoleAssignment(id string) (authz.Assignment, bool, error) 
 	if err != nil || !ok {
 		return authz.Assignment{}, ok, err
 	}
-	if _, err := s.db.Exec(`DELETE FROM role_assignments WHERE id = ?`, id); err != nil {
+	if _, err := s.db.Exec(`DELETE FROM role_assignments WHERE id = ? COLLATE NOCASE`, id); err != nil {
 		return authz.Assignment{}, false, err
 	}
 	return a, true, nil
 }
 
-// UpsertRoleAssignment stores a role assignment.
+// UpsertRoleAssignment stores a role assignment. Role assignment ids (ARM
+// resource paths) compare case-insensitively.
 func (s *Store) UpsertRoleAssignment(a authz.Assignment) error {
 	pt := a.PrincipalType
 	if pt == "" {
 		pt = "ServicePrincipal"
 	}
-	_, err := s.db.Exec(`
+	var existingID string
+	err := s.db.QueryRow(`SELECT id FROM role_assignments WHERE id = ? COLLATE NOCASE LIMIT 1`, a.ID).Scan(&existingID)
+	if err == nil {
+		_, err = s.db.Exec(`UPDATE role_assignments SET id=?, scope=?, role_definition_id=?, principal_id=?, principal_type=? WHERE id = ? COLLATE NOCASE`,
+			a.ID, a.Scope, a.RoleDefinitionID, a.PrincipalID, pt, existingID)
+		return err
+	}
+	if err != sql.ErrNoRows {
+		return err
+	}
+	_, err = s.db.Exec(`
 INSERT INTO role_assignments (id, scope, role_definition_id, principal_id, principal_type)
-VALUES (?, ?, ?, ?, ?)
-ON CONFLICT(id) DO UPDATE SET scope=excluded.scope, role_definition_id=excluded.role_definition_id, principal_id=excluded.principal_id, principal_type=excluded.principal_type`,
+VALUES (?, ?, ?, ?, ?)`,
 		a.ID, a.Scope, a.RoleDefinitionID, a.PrincipalID, pt)
 	return err
 }
@@ -121,7 +132,7 @@ ON CONFLICT(id) DO UPDATE SET scope=excluded.scope, role_definition_id=excluded.
 // GetRoleAssignment loads one assignment.
 func (s *Store) GetRoleAssignment(id string) (authz.Assignment, bool, error) {
 	var a authz.Assignment
-	err := s.db.QueryRow(`SELECT id, scope, role_definition_id, principal_id, principal_type FROM role_assignments WHERE id = ?`, id).
+	err := s.db.QueryRow(`SELECT id, scope, role_definition_id, principal_id, principal_type FROM role_assignments WHERE id = ? COLLATE NOCASE`, id).
 		Scan(&a.ID, &a.Scope, &a.RoleDefinitionID, &a.PrincipalID, &a.PrincipalType)
 	if err == sql.ErrNoRows {
 		return authz.Assignment{}, false, nil
@@ -134,7 +145,7 @@ func (s *Store) GetRoleAssignment(id string) (authz.Assignment, bool, error) {
 
 // GetSubscription returns subscription metadata.
 func (s *Store) GetSubscription(id string) (displayName, state, tenantID string, ok bool, err error) {
-	err = s.db.QueryRow(`SELECT display_name, state, tenant_id FROM subscriptions WHERE id = ?`, id).
+	err = s.db.QueryRow(`SELECT display_name, state, tenant_id FROM subscriptions WHERE id = ? COLLATE NOCASE`, id).
 		Scan(&displayName, &state, &tenantID)
 	if err == sql.ErrNoRows {
 		return "", "", "", false, nil
@@ -176,7 +187,7 @@ ON CONFLICT(subscription_id, name) DO UPDATE SET location=excluded.location`,
 
 // GetResourceGroup loads a resource group.
 func (s *Store) GetResourceGroup(subID, name string) (location string, ok bool, err error) {
-	err = s.db.QueryRow(`SELECT location FROM resource_groups WHERE subscription_id = ? AND name = ?`, subID, name).
+	err = s.db.QueryRow(`SELECT location FROM resource_groups WHERE subscription_id = ? COLLATE NOCASE AND name = ? COLLATE NOCASE`, subID, name).
 		Scan(&location)
 	if err == sql.ErrNoRows {
 		return "", false, nil
@@ -189,7 +200,7 @@ func (s *Store) GetResourceGroup(subID, name string) (location string, ok bool, 
 
 // ListResourceGroups lists RGs in a subscription.
 func (s *Store) ListResourceGroups(subID string) ([]struct{ Name, Location string }, error) {
-	rows, err := s.db.Query(`SELECT name, location FROM resource_groups WHERE subscription_id = ? ORDER BY name`, subID)
+	rows, err := s.db.Query(`SELECT name, location FROM resource_groups WHERE subscription_id = ? COLLATE NOCASE ORDER BY name`, subID)
 	if err != nil {
 		return nil, err
 	}

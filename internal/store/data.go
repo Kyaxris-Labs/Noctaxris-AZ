@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris-AZ/internal/config"
@@ -21,18 +22,34 @@ func (s *Store) UpsertStorageAccount(subID, rg, name, location, listenAddr strin
 	if location == "" {
 		location = "eastus"
 	}
-	existing, ok, err := s.GetStorageAccountKeyIn(subID, rg, name)
+	existing, existing2, ok, err := s.getStorageAccountKeyPairIn(subID, rg, name)
 	if err != nil {
 		return "", err
 	}
+	secondary := existing2
 	if ok {
 		accountKey = existing
-	} else {
-		raw := make([]byte, 64)
-		if _, err := io.ReadFull(rand.Reader, raw); err != nil {
-			return "", fmt.Errorf("generate account key: %w", err)
+		if secondary == "" {
+			secondary, err = generateStorageAccountKey()
+			if err != nil {
+				return "", err
+			}
 		}
-		accountKey = base64.StdEncoding.EncodeToString(raw)
+	} else {
+		accountKey, err = generateStorageAccountKey()
+		if err != nil {
+			return "", err
+		}
+		secondary, err = generateStorageAccountKey()
+		if err != nil {
+			return "", err
+		}
+	}
+	if secondary == accountKey {
+		secondary, err = generateStorageAccountKey()
+		if err != nil {
+			return "", err
+		}
 	}
 	if config.AzuriteWellKnownCredentials(name, accountKey) && !config.ListenIsLoopback(listenAddr) {
 		return "", fmt.Errorf("refusing Azurite well-known credentials on non-loopback listen %q", listenAddr)
@@ -41,17 +58,30 @@ func (s *Store) UpsertStorageAccount(subID, rg, name, location, listenAddr strin
 	if err != nil {
 		return "", fmt.Errorf("seal account key: %w", err)
 	}
+	sealed2, err := Seal(s.master, []byte(secondary))
+	if err != nil {
+		return "", fmt.Errorf("seal secondary account key: %w", err)
+	}
 	_, err = s.db.Exec(`
-INSERT INTO storage_accounts (subscription_id, resource_group, name, location, account_key_sealed)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO storage_accounts (subscription_id, resource_group, name, location, account_key_sealed, account_key2_sealed)
+VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(subscription_id, resource_group, name) DO UPDATE SET
   location=excluded.location,
-  account_key_sealed=excluded.account_key_sealed`,
-		subID, rg, name, location, sealed)
+  account_key_sealed=excluded.account_key_sealed,
+  account_key2_sealed=excluded.account_key2_sealed`,
+		subID, rg, name, location, sealed, sealed2)
 	if err != nil {
 		return "", err
 	}
 	return accountKey, nil
+}
+
+func generateStorageAccountKey() (string, error) {
+	raw := make([]byte, 64)
+	if _, err := io.ReadFull(rand.Reader, raw); err != nil {
+		return "", fmt.Errorf("generate account key: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(raw), nil
 }
 
 // GetStorageAccount loads ARM metadata for a storage account.
@@ -132,44 +162,131 @@ WHERE name = ?`, accountName)
 	return row.SubscriptionID, row.ResourceGroup, row.Location, true, nil
 }
 
-// GetStorageAccountKey unseals the account key when exactly one row has that name.
-// Missing and ambiguous names are not found, so a second subscription's key is not returned.
+// GetStorageAccountKey unseals the primary account key when exactly one row has
+// that name. Missing and ambiguous names are not found, so a second
+// subscription's key is not returned.
 func (s *Store) GetStorageAccountKey(accountName string) (string, bool, error) {
-	rows, err := s.db.Query(`SELECT account_key_sealed FROM storage_accounts WHERE name = ?`, accountName)
-	if err != nil {
-		return "", false, err
-	}
-	defer rows.Close()
-	var sealed [][]byte
-	for rows.Next() {
-		var b []byte
-		if err := rows.Scan(&b); err != nil {
-			return "", false, err
-		}
-		sealed = append(sealed, b)
-	}
-	if err := rows.Err(); err != nil {
-		return "", false, err
-	}
-	if len(sealed) != 1 {
-		return "", false, nil
-	}
-	return unsealAccountKey(s.master, sealed[0])
+	primary, _, ok, err := s.GetStorageAccountKeys(accountName)
+	return primary, ok, err
 }
 
-// GetStorageAccountKeyIn unseals the key for one subscription, resource group, and name.
+// GetStorageAccountKeys unseals both keys when exactly one row has that name.
+func (s *Store) GetStorageAccountKeys(accountName string) (primary, secondary string, ok bool, err error) {
+	rows, err := s.db.Query(`
+SELECT subscription_id, resource_group, name, account_key_sealed, account_key2_sealed
+FROM storage_accounts WHERE name = ?`, accountName)
+	if err != nil {
+		return "", "", false, err
+	}
+	type row struct {
+		sub, rg, name    string
+		sealed1, sealed2 []byte
+	}
+	var matches []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.sub, &r.rg, &r.name, &r.sealed1, &r.sealed2); err != nil {
+			rows.Close()
+			return "", "", false, err
+		}
+		matches = append(matches, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return "", "", false, err
+	}
+	rows.Close()
+	if len(matches) != 1 {
+		return "", "", false, nil
+	}
+	r := matches[0]
+	primary, ok, err = unsealAccountKey(s.master, r.sealed1)
+	if err != nil || !ok {
+		return "", "", false, err
+	}
+	secondary, err = s.ensureStorageAccountSecondary(r.sub, r.rg, r.name, primary, r.sealed2)
+	if err != nil {
+		return "", "", false, err
+	}
+	return primary, secondary, true, nil
+}
+
+// GetStorageAccountKeyIn unseals the primary key for one subscription, resource group, and name.
 func (s *Store) GetStorageAccountKeyIn(subID, rg, name string) (string, bool, error) {
-	var sealed []byte
-	err := s.db.QueryRow(`
-SELECT account_key_sealed FROM storage_accounts
-WHERE subscription_id = ? AND resource_group = ? AND name = ?`, subID, rg, name).Scan(&sealed)
+	primary, _, ok, err := s.GetStorageAccountKeysIn(subID, rg, name)
+	return primary, ok, err
+}
+
+// GetStorageAccountKeysIn unseals both keys for one subscription, resource group, and name.
+func (s *Store) GetStorageAccountKeysIn(subID, rg, name string) (primary, secondary string, ok bool, err error) {
+	primary, secondary, ok, err = s.getStorageAccountKeyPairIn(subID, rg, name)
+	if err != nil || !ok {
+		return "", "", false, err
+	}
+	if secondary == "" {
+		secondary, err = s.ensureStorageAccountSecondary(subID, rg, name, primary, nil)
+		if err != nil {
+			return "", "", false, err
+		}
+	}
+	return primary, secondary, true, nil
+}
+
+func (s *Store) getStorageAccountKeyPairIn(subID, rg, name string) (primary, secondary string, ok bool, err error) {
+	var sealed1, sealed2 []byte
+	err = s.db.QueryRow(`
+SELECT account_key_sealed, account_key2_sealed FROM storage_accounts
+WHERE subscription_id = ? AND resource_group = ? AND name = ?`, subID, rg, name).Scan(&sealed1, &sealed2)
 	if err == sql.ErrNoRows {
-		return "", false, nil
+		return "", "", false, nil
 	}
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
-	return unsealAccountKey(s.master, sealed)
+	primary, ok, err = unsealAccountKey(s.master, sealed1)
+	if err != nil || !ok {
+		return "", "", false, err
+	}
+	if len(sealed2) > 0 {
+		secondary, _, err = unsealAccountKey(s.master, sealed2)
+		if err != nil {
+			return "", "", false, err
+		}
+	}
+	return primary, secondary, true, nil
+}
+
+func (s *Store) ensureStorageAccountSecondary(subID, rg, name, primary string, sealedSecondary []byte) (string, error) {
+	if len(sealedSecondary) > 0 {
+		secondary, ok, err := unsealAccountKey(s.master, sealedSecondary)
+		if err != nil {
+			return "", err
+		}
+		if ok && secondary != "" {
+			return secondary, nil
+		}
+	}
+	secondary, err := generateStorageAccountKey()
+	if err != nil {
+		return "", err
+	}
+	if secondary == primary {
+		secondary, err = generateStorageAccountKey()
+		if err != nil {
+			return "", err
+		}
+	}
+	sealed, err := Seal(s.master, []byte(secondary))
+	if err != nil {
+		return "", fmt.Errorf("seal secondary account key: %w", err)
+	}
+	_, err = s.db.Exec(`
+UPDATE storage_accounts SET account_key2_sealed = ?
+WHERE subscription_id = ? AND resource_group = ? AND name = ?`, sealed, subID, rg, name)
+	if err != nil {
+		return "", err
+	}
+	return secondary, nil
 }
 
 func unsealAccountKey(master MasterKey, sealed []byte) (string, bool, error) {
@@ -188,10 +305,54 @@ func nameTakenElsewhere(s *Store, query, name, subID, rg string) (bool, error) {
 	return n > 0, nil
 }
 
+// ContainerRecord is a stored blob container with stable timestamps.
+type ContainerRecord struct {
+	Name      string
+	CreatedAt string
+	UpdatedAt string
+}
+
 // CreateContainer creates a blob container.
 func (s *Store) CreateContainer(account, name string) error {
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO blob_containers (account, name) VALUES (?, ?)`, account, name)
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.Exec(`
+INSERT OR IGNORE INTO blob_containers (account, name, created_at, updated_at) VALUES (?, ?, ?, ?)`,
+		account, name, now, now)
 	return err
+}
+
+// ListContainerRecords returns containers with their stored timestamps.
+func (s *Store) ListContainerRecords(account string) ([]ContainerRecord, error) {
+	rows, err := s.db.Query(`
+SELECT name, created_at, updated_at FROM blob_containers WHERE account = ? ORDER BY name`, account)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ContainerRecord
+	for rows.Next() {
+		var rec ContainerRecord
+		if err := rows.Scan(&rec.Name, &rec.CreatedAt, &rec.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// GetContainerRecord loads one container with its stored timestamps.
+func (s *Store) GetContainerRecord(account, name string) (ContainerRecord, bool, error) {
+	var rec ContainerRecord
+	err := s.db.QueryRow(`
+SELECT name, created_at, updated_at FROM blob_containers WHERE account = ? AND name = ?`, account, name).
+		Scan(&rec.Name, &rec.CreatedAt, &rec.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return ContainerRecord{}, false, nil
+	}
+	if err != nil {
+		return ContainerRecord{}, false, err
+	}
+	return rec, true, nil
 }
 
 // ListContainers returns container names for an account.
@@ -228,19 +389,61 @@ func (s *Store) DeleteContainer(account, name string) error {
 	return tx.Commit()
 }
 
-// PutBlob stores blob content.
+// PutBlob stores blob content with stable creation/update timestamps.
 func (s *Store) PutBlob(account, container, name string, content []byte, contentType string) error {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
+	now := time.Now().UTC().Format(time.RFC3339)
 	_, err := s.db.Exec(`
-INSERT INTO blobs (account, container, name, content, content_type)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO blobs (account, container, name, content, content_type, created_at, updated_at, metadata_json, tags_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, '{}', '{}')
 ON CONFLICT(account, container, name) DO UPDATE SET
   content=excluded.content,
-  content_type=excluded.content_type`,
-		account, container, name, content, contentType)
+  content_type=excluded.content_type,
+  updated_at=excluded.updated_at,
+  metadata_json='{}',
+  tags_json='{}'`,
+		account, container, name, content, contentType, now, now)
 	return err
+}
+
+// PutBlobMetadata replaces a blob's metadata map and updates its modified time.
+func (s *Store) PutBlobMetadata(account, container, name, metadataJSON string) (bool, error) {
+	if strings.TrimSpace(metadataJSON) == "" {
+		metadataJSON = "{}"
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.db.Exec(`
+UPDATE blobs SET metadata_json = ?, updated_at = ? WHERE account = ? AND container = ? AND name = ?`,
+		metadataJSON, now, account, container, name)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// PutBlobTags replaces a blob's tag map and updates its modified time.
+func (s *Store) PutBlobTags(account, container, name, tagsJSON string) (bool, error) {
+	if strings.TrimSpace(tagsJSON) == "" {
+		tagsJSON = "{}"
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.db.Exec(`
+UPDATE blobs SET tags_json = ?, updated_at = ? WHERE account = ? AND container = ? AND name = ?`,
+		tagsJSON, now, account, container, name)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // ListBlobs returns blob names in a container.
@@ -291,10 +494,54 @@ DELETE FROM blobs WHERE account = ? AND container = ? AND name = ?`, account, co
 	return n > 0, nil
 }
 
+// QueueRecord is a stored storage queue with stable timestamps.
+type QueueRecord struct {
+	Name      string
+	CreatedAt string
+	UpdatedAt string
+}
+
 // CreateQueue creates a storage queue.
 func (s *Store) CreateQueue(account, name string) error {
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO storage_queues (account, name) VALUES (?, ?)`, account, name)
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.Exec(`
+INSERT OR IGNORE INTO storage_queues (account, name, created_at, updated_at) VALUES (?, ?, ?, ?)`,
+		account, name, now, now)
 	return err
+}
+
+// ListQueueRecords returns queues with their stored timestamps.
+func (s *Store) ListQueueRecords(account string) ([]QueueRecord, error) {
+	rows, err := s.db.Query(`
+SELECT name, created_at, updated_at FROM storage_queues WHERE account = ? ORDER BY name`, account)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []QueueRecord
+	for rows.Next() {
+		var rec QueueRecord
+		if err := rows.Scan(&rec.Name, &rec.CreatedAt, &rec.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// GetQueueRecord loads one queue with its stored timestamps.
+func (s *Store) GetQueueRecord(account, name string) (QueueRecord, bool, error) {
+	var rec QueueRecord
+	err := s.db.QueryRow(`
+SELECT name, created_at, updated_at FROM storage_queues WHERE account = ? AND name = ?`, account, name).
+		Scan(&rec.Name, &rec.CreatedAt, &rec.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return QueueRecord{}, false, nil
+	}
+	if err != nil {
+		return QueueRecord{}, false, err
+	}
+	return rec, true, nil
 }
 
 // Enqueue appends a storage queue message.
@@ -664,9 +911,7 @@ func (s *Store) CreateServiceBusQueue(namespace, name string) error {
 
 // EnqueueSB appends a Service Bus message.
 func (s *Store) EnqueueSB(namespace, queue string, body []byte) error {
-	_, err := s.db.Exec(`
-INSERT INTO servicebus_messages (namespace, queue, body, locked_until, inserted_at)
-VALUES (?, ?, ?, '', ?)`, namespace, queue, body, time.Now().UTC().Format(time.RFC3339))
+	_, err := s.EnqueueSBRaw(namespace, queue, SBEnqueueOptions{Body: body})
 	return err
 }
 

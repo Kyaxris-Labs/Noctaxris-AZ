@@ -46,7 +46,7 @@ func TestCertificateExportableSecretSignsClientAssertion(t *testing.T) {
 	defer srv.Close()
 	auth := func(req *http.Request) { req.Header.Set("Authorization", "Bearer root-token") }
 
-	locked, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/certificates/locked",
+	locked, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/certificates/locked?api-version=7.4",
 		strings.NewReader(`{"value":"-----BEGIN CERTIFICATE-----\nLAB\n-----END CERTIFICATE-----","policy":{"key_props":{"exportable":false}}}`))
 	auth(locked)
 	locked.Header.Set("Content-Type", "application/json")
@@ -58,7 +58,7 @@ func TestCertificateExportableSecretSignsClientAssertion(t *testing.T) {
 	if lres.StatusCode != http.StatusOK {
 		t.Fatalf("put locked cert %d", lres.StatusCode)
 	}
-	getLocked, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/secrets/locked", nil)
+	getLocked, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/secrets/locked?api-version=7.4", nil)
 	auth(getLocked)
 	gl, err := http.DefaultClient.Do(getLocked)
 	if err != nil {
@@ -70,7 +70,7 @@ func TestCertificateExportableSecretSignsClientAssertion(t *testing.T) {
 		t.Fatalf("non-exportable secret GET %d", gl.StatusCode)
 	}
 
-	exp, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/certificates/exportable",
+	exp, _ := http.NewRequest(http.MethodPut, srv.URL+"/keyvault/kv1/certificates/exportable?api-version=7.4",
 		strings.NewReader(`{"policy":{"key_props":{"exportable":true}}}`))
 	auth(exp)
 	exp.Header.Set("Content-Type", "application/json")
@@ -84,7 +84,7 @@ func TestCertificateExportableSecretSignsClientAssertion(t *testing.T) {
 		t.Fatalf("put exportable cert %d %s", eres.StatusCode, eb)
 	}
 
-	getCer, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/certificates/exportable", nil)
+	getCer, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/certificates/exportable?api-version=7.4", nil)
 	auth(getCer)
 	gc, err := http.DefaultClient.Do(getCer)
 	if err != nil {
@@ -98,7 +98,7 @@ func TestCertificateExportableSecretSignsClientAssertion(t *testing.T) {
 		t.Fatalf("certificate GET should stay public cer: %#v", cerBody)
 	}
 
-	getSec, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/secrets/exportable", nil)
+	getSec, _ := http.NewRequest(http.MethodGet, srv.URL+"/keyvault/kv1/secrets/exportable?api-version=7.4", nil)
 	auth(getSec)
 	gs, err := http.DefaultClient.Do(getSec)
 	if err != nil {

@@ -37,12 +37,12 @@ func (s *Store) DequeueSBWithMeta(namespace, queue, sessionID string, deadLetter
 		err = tx.QueryRow(`
 SELECT id, body FROM servicebus_messages
 WHERE namespace = ? AND queue = ? AND dead_letter = ? AND session_id = ? AND state = 'active'
-ORDER BY id ASC LIMIT 1`, namespace, queue, dl, sessionID).Scan(&id, &body)
+ORDER BY sequence_number ASC LIMIT 1`, namespace, queue, dl, sessionID).Scan(&id, &body)
 	} else {
 		err = tx.QueryRow(`
 SELECT id, body FROM servicebus_messages
 WHERE namespace = ? AND queue = ? AND dead_letter = ? AND state = 'active'
-ORDER BY id ASC LIMIT 1`, namespace, queue, dl).Scan(&id, &body)
+ORDER BY sequence_number ASC LIMIT 1`, namespace, queue, dl).Scan(&id, &body)
 	}
 	if err == sql.ErrNoRows {
 		return nil, false, nil
@@ -121,9 +121,12 @@ func (s *Store) ListServiceBusQueues(namespace string) ([]SBQueueInfo, error) {
 	return out, rows.Err()
 }
 
-// DeleteServiceBusQueue deletes a queue and its messages.
+// DeleteServiceBusQueue deletes a queue, its messages, and its sequence counter.
 func (s *Store) DeleteServiceBusQueue(namespace, name string) error {
 	if _, err := s.db.Exec(`DELETE FROM servicebus_messages WHERE namespace = ? AND queue = ?`, namespace, name); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM servicebus_entity_sequences WHERE namespace = ? AND queue = ?`, namespace, name); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(`DELETE FROM servicebus_auth_rules WHERE namespace = ? AND entity = ?`, namespace, name); err != nil {
@@ -177,6 +180,9 @@ func (s *Store) ListServiceBusNamespaces(subID, rg string) ([]SBNamespaceInfo, e
 // DeleteServiceBusNamespace removes a namespace, queues, topics, messages, and rules.
 func (s *Store) DeleteServiceBusNamespace(subID, rg, name string) error {
 	if _, err := s.db.Exec(`DELETE FROM servicebus_messages WHERE namespace = ?`, name); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM servicebus_entity_sequences WHERE namespace = ?`, name); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(`DELETE FROM servicebus_topic_messages WHERE namespace = ?`, name); err != nil {
@@ -644,7 +650,70 @@ func parseSBTime(v string) time.Time {
 	return time.Time{}
 }
 
-// EnqueueSBRaw stores a Service Bus message with raw AMQP payload metadata.
+// nextSBSequence allocates the next per-queue sequence number inside tx.
+// Service Bus sequence numbers are monotonic per entity and do not share a
+// namespace-global counter.
+func nextSBSequence(tx *sql.Tx, namespace, queue string) (int64, error) {
+	if _, err := tx.Exec(`
+INSERT INTO servicebus_entity_sequences (namespace, queue, last_sequence)
+VALUES (?, ?, 1)
+ON CONFLICT(namespace, queue) DO UPDATE SET last_sequence = last_sequence + 1`,
+		namespace, queue); err != nil {
+		return 0, err
+	}
+	var seq int64
+	if err := tx.QueryRow(`SELECT last_sequence FROM servicebus_entity_sequences WHERE namespace = ? AND queue = ?`,
+		namespace, queue).Scan(&seq); err != nil {
+		return 0, err
+	}
+	return seq, nil
+}
+
+// backfillSBMessageSequences assigns per-queue sequence numbers to legacy rows
+// and seeds servicebus_entity_sequences when the sequence_number column is
+// added to an existing database.
+func (s *Store) backfillSBMessageSequences() {
+	rows, err := s.db.Query(`SELECT DISTINCT namespace, queue FROM servicebus_messages ORDER BY namespace, queue`)
+	if err != nil {
+		return
+	}
+	type entity struct{ namespace, queue string }
+	var entities []entity
+	for rows.Next() {
+		var e entity
+		if err := rows.Scan(&e.namespace, &e.queue); err == nil {
+			entities = append(entities, e)
+		}
+	}
+	rows.Close()
+	for _, e := range entities {
+		msgRows, err := s.db.Query(`
+SELECT id FROM servicebus_messages WHERE namespace = ? AND queue = ? ORDER BY id ASC`, e.namespace, e.queue)
+		if err != nil {
+			continue
+		}
+		var ids []int64
+		for msgRows.Next() {
+			var id int64
+			if err := msgRows.Scan(&id); err == nil {
+				ids = append(ids, id)
+			}
+		}
+		msgRows.Close()
+		for i, id := range ids {
+			_, _ = s.db.Exec(`UPDATE servicebus_messages SET sequence_number = ? WHERE id = ?`, int64(i+1), id)
+		}
+		if len(ids) > 0 {
+			_, _ = s.db.Exec(`
+INSERT INTO servicebus_entity_sequences (namespace, queue, last_sequence) VALUES (?, ?, ?)
+ON CONFLICT(namespace, queue) DO UPDATE SET last_sequence = excluded.last_sequence`,
+				e.namespace, e.queue, int64(len(ids)))
+		}
+	}
+}
+
+// EnqueueSBRaw stores a Service Bus message with raw AMQP payload metadata and
+// returns its per-entity sequence number.
 func (s *Store) EnqueueSBRaw(namespace, queue string, opts SBEnqueueOptions) (int64, error) {
 	if opts.State == "" {
 		opts.State = "active"
@@ -661,19 +730,30 @@ func (s *Store) EnqueueSBRaw(namespace, queue string, opts SBEnqueueOptions) (in
 	if body == nil {
 		body = []byte{}
 	}
-	res, err := s.db.Exec(`
-INSERT INTO servicebus_messages
- (namespace, queue, body, locked_until, inserted_at, session_id, dead_letter, delivery_count, lock_token, state, raw_message, dead_letter_reason, dead_letter_description)
-VALUES (?, ?, ?, '', ?, ?, ?, ?, '', ?, ?, ?, ?)`,
-		namespace, queue, body, sbTime(time.Now()), opts.SessionID, dl, opts.DeliveryCount, opts.State, raw, opts.DeadLetterReason, opts.DeadLetterDescription)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
-	id, err := res.LastInsertId()
-	return id, err
+	defer func() { _ = tx.Rollback() }()
+	seq, err := nextSBSequence(tx, namespace, queue)
+	if err != nil {
+		return 0, err
+	}
+	_, err = tx.Exec(`
+INSERT INTO servicebus_messages
+ (namespace, queue, sequence_number, body, locked_until, inserted_at, session_id, dead_letter, delivery_count, lock_token, state, raw_message, dead_letter_reason, dead_letter_description)
+VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', ?, ?, ?, ?)`,
+		namespace, queue, seq, body, sbTime(time.Now()), opts.SessionID, dl, opts.DeliveryCount, opts.State, raw, opts.DeadLetterReason, opts.DeadLetterDescription)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return seq, nil
 }
 
-const sbMessageColumns = `id, namespace, queue, body, raw_message, session_id, dead_letter, dead_letter_reason, dead_letter_description, state, delivery_count, lock_token, locked_until, inserted_at`
+const sbMessageColumns = `sequence_number, namespace, queue, body, raw_message, session_id, dead_letter, dead_letter_reason, dead_letter_description, state, delivery_count, lock_token, locked_until, inserted_at`
 
 type sbRowScanner interface {
 	Scan(dest ...any) error
@@ -731,7 +811,7 @@ WHERE namespace = ? AND queue = ? AND dead_letter = ? AND state = 'active'
 			query += ` AND session_id = ?`
 			args = append(args, sessionID)
 		}
-		query += ` ORDER BY id ASC LIMIT 1`
+		query += ` ORDER BY sequence_number ASC LIMIT 1`
 		row := tx.QueryRow(query, args...)
 		msg, err := scanSBMessage(row)
 		if err == sql.ErrNoRows {
@@ -748,13 +828,16 @@ WHERE namespace = ? AND queue = ? AND dead_letter = ? AND state = 'active'
 UPDATE servicebus_messages
 SET dead_letter = 1, state = 'active', lock_token = '', locked_until = '',
     dead_letter_reason = ?, dead_letter_description = ?
-WHERE id = ?`, "MaxDeliveryCountExceeded", fmt.Sprintf("Message exceeded max delivery count %d.", maxDelivery), msg.ID); err != nil {
+WHERE namespace = ? AND queue = ? AND sequence_number = ?`,
+				"MaxDeliveryCountExceeded", fmt.Sprintf("Message exceeded max delivery count %d.", maxDelivery),
+				namespace, queue, msg.ID); err != nil {
 				return nil, err
 			}
 			continue
 		}
 		if !lock {
-			if _, err := tx.Exec(`DELETE FROM servicebus_messages WHERE id = ?`, msg.ID); err != nil {
+			if _, err := tx.Exec(`DELETE FROM servicebus_messages WHERE namespace = ? AND queue = ? AND sequence_number = ?`,
+				namespace, queue, msg.ID); err != nil {
 				return nil, err
 			}
 			if err := tx.Commit(); err != nil {
@@ -772,7 +855,7 @@ WHERE id = ?`, "MaxDeliveryCountExceeded", fmt.Sprintf("Message exceeded max del
 		}
 		if _, err := tx.Exec(`
 UPDATE servicebus_messages SET locked_until = ?, lock_token = ?, delivery_count = delivery_count + 1
-WHERE id = ?`, sbTime(until), token, msg.ID); err != nil {
+WHERE namespace = ? AND queue = ? AND sequence_number = ?`, sbTime(until), token, namespace, queue, msg.ID); err != nil {
 			return nil, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -814,13 +897,13 @@ func (s *Store) PeekSBMessages(namespace, queue string, subqueue bool, fromSeque
 		dl = 1
 	}
 	query := `SELECT ` + sbMessageColumns + ` FROM servicebus_messages
-WHERE namespace = ? AND queue = ? AND dead_letter = ? AND state = 'active' AND id >= ?`
+WHERE namespace = ? AND queue = ? AND dead_letter = ? AND state = 'active' AND sequence_number >= ?`
 	args := []any{namespace, queue, dl, fromSequence}
 	if sessionID != "" {
 		query += ` AND session_id = ?`
 		args = append(args, sessionID)
 	}
-	query += ` ORDER BY id ASC LIMIT ?`
+	query += ` ORDER BY sequence_number ASC LIMIT ?`
 	args = append(args, maxCount)
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
@@ -860,7 +943,7 @@ func (s *Store) GetSBMessagesByIDs(namespace, queue string, ids []int64) ([]SBSt
 		args = append(args, id)
 	}
 	query := `SELECT ` + sbMessageColumns + ` FROM servicebus_messages
-WHERE namespace = ? AND queue = ? AND id IN (` + strings.Join(placeholders, ",") + `) ORDER BY id ASC`
+WHERE namespace = ? AND queue = ? AND sequence_number IN (` + strings.Join(placeholders, ",") + `) ORDER BY sequence_number ASC`
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
@@ -889,7 +972,7 @@ func (s *Store) LockSBMessageByID(namespace, queue string, id int64, lockToken s
 	res, err := s.db.Exec(`
 UPDATE servicebus_messages
 SET locked_until = ?, lock_token = ?, delivery_count = delivery_count + 1, state = 'active'
-WHERE namespace = ? AND queue = ? AND id = ?`, sbTime(until), lockToken, namespace, queue, id)
+WHERE namespace = ? AND queue = ? AND sequence_number = ?`, sbTime(until), lockToken, namespace, queue, id)
 	if err != nil {
 		return false, err
 	}
@@ -897,9 +980,9 @@ WHERE namespace = ? AND queue = ? AND id = ?`, sbTime(until), lockToken, namespa
 	return n > 0, nil
 }
 
-// DeleteSBMessageByID permanently removes a message.
+// DeleteSBMessageByID permanently removes a message by sequence number.
 func (s *Store) DeleteSBMessageByID(namespace, queue string, id int64) (bool, error) {
-	res, err := s.db.Exec(`DELETE FROM servicebus_messages WHERE namespace = ? AND queue = ? AND id = ?`, namespace, queue, id)
+	res, err := s.db.Exec(`DELETE FROM servicebus_messages WHERE namespace = ? AND queue = ? AND sequence_number = ?`, namespace, queue, id)
 	if err != nil {
 		return false, err
 	}
@@ -909,13 +992,13 @@ func (s *Store) DeleteSBMessageByID(namespace, queue string, id int64) (bool, er
 
 // AbandonSBMessageByID releases a lock so the message is redelivered.
 func (s *Store) AbandonSBMessageByID(namespace, queue string, id int64) error {
-	_, err := s.db.Exec(`UPDATE servicebus_messages SET locked_until = '', lock_token = '', state = 'active' WHERE namespace = ? AND queue = ? AND id = ?`, namespace, queue, id)
+	_, err := s.db.Exec(`UPDATE servicebus_messages SET locked_until = '', lock_token = '', state = 'active' WHERE namespace = ? AND queue = ? AND sequence_number = ?`, namespace, queue, id)
 	return err
 }
 
 // DeferSBMessageByID marks a message deferred, hiding it from normal receive and peek.
 func (s *Store) DeferSBMessageByID(namespace, queue string, id int64) error {
-	_, err := s.db.Exec(`UPDATE servicebus_messages SET locked_until = '', lock_token = '', state = 'deferred' WHERE namespace = ? AND queue = ? AND id = ?`, namespace, queue, id)
+	_, err := s.db.Exec(`UPDATE servicebus_messages SET locked_until = '', lock_token = '', state = 'deferred' WHERE namespace = ? AND queue = ? AND sequence_number = ?`, namespace, queue, id)
 	return err
 }
 
@@ -925,14 +1008,14 @@ func (s *Store) DeadLetterSBMessageByID(namespace, queue string, id int64, reaso
 UPDATE servicebus_messages
 SET dead_letter = 1, state = 'active', locked_until = '', lock_token = '',
     dead_letter_reason = ?, dead_letter_description = ?
-WHERE namespace = ? AND queue = ? AND id = ?`, reason, description, namespace, queue, id)
+WHERE namespace = ? AND queue = ? AND sequence_number = ?`, reason, description, namespace, queue, id)
 	return err
 }
 
 // FindSBMessageByLockToken loads a message by its settlement lock token.
 func (s *Store) FindSBMessageByLockToken(namespace, queue, lockToken string) (*SBStoredMessage, error) {
 	row := s.db.QueryRow(`SELECT `+sbMessageColumns+` FROM servicebus_messages
-WHERE namespace = ? AND queue = ? AND lock_token = ? ORDER BY id ASC LIMIT 1`, namespace, queue, lockToken)
+WHERE namespace = ? AND queue = ? AND lock_token = ? ORDER BY sequence_number ASC LIMIT 1`, namespace, queue, lockToken)
 	msg, err := scanSBMessage(row)
 	if err == sql.ErrNoRows {
 		return nil, nil

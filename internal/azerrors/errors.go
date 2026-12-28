@@ -34,13 +34,27 @@ func Unauthenticated(w http.ResponseWriter, message string) {
 // KeyVaultUnauthenticated writes 401 with WWW-Authenticate for Key Vault data plane.
 func KeyVaultUnauthenticated(w http.ResponseWriter, authorization, resource string) {
 	if authorization == "" {
-		authorization = "http://127.0.0.1:4599"
+		authorization = "https://login.microsoftonline.com/common"
 	}
 	if resource == "" {
 		resource = "https://vault.azure.net"
 	}
 	w.Header().Set("WWW-Authenticate", `Bearer authorization="`+authorization+`", resource="`+resource+`"`)
 	WriteARM(w, http.StatusUnauthorized, "Unauthorized", "AKV10000: Request is missing a Bearer or PoP token.")
+}
+
+// KeyVaultInvalidAudience writes 401 with the vault challenge for a token
+// minted for a different resource audience.
+func KeyVaultInvalidAudience(w http.ResponseWriter, authorization, resource string) {
+	if authorization == "" {
+		authorization = "https://login.microsoftonline.com/common"
+	}
+	if resource == "" {
+		resource = "https://vault.azure.net"
+	}
+	w.Header().Set("WWW-Authenticate", `Bearer authorization="`+authorization+`", resource="`+resource+`"`)
+	WriteARM(w, http.StatusUnauthorized, "InvalidAuthenticationTokenAudience",
+		"The access token has been obtained from wrong audience or resource. It should match "+resource+".")
 }
 
 // Forbidden writes HTTP 403.

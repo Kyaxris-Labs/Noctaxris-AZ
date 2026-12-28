@@ -22,6 +22,8 @@ type ACRManifestRow struct {
 	Digest    string
 	Content   []byte
 	MediaType string
+	CreatedAt string
+	UpdatedAt string
 }
 
 // GetACRUpload returns the upload owner key and accumulated bytes.
@@ -126,7 +128,7 @@ WHERE name = ? AND reference NOT LIKE 'sha256:%' ORDER BY reference`, repoKey)
 
 // ListACRManifestRows returns all references stored for a repository.
 func (s *Store) ListACRManifestRows(repoKey string) ([]ACRManifestRow, error) {
-	rows, err := s.db.Query(`SELECT name, reference, digest, content, media_type
+	rows, err := s.db.Query(`SELECT name, reference, digest, content, media_type, created_at, updated_at
 FROM acr_manifests WHERE name = ? ORDER BY reference`, repoKey)
 	if err != nil {
 		return nil, err
@@ -135,7 +137,7 @@ FROM acr_manifests WHERE name = ? ORDER BY reference`, repoKey)
 	var out []ACRManifestRow
 	for rows.Next() {
 		var r ACRManifestRow
-		if err := rows.Scan(&r.Name, &r.Reference, &r.Digest, &r.Content, &r.MediaType); err != nil {
+		if err := rows.Scan(&r.Name, &r.Reference, &r.Digest, &r.Content, &r.MediaType, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

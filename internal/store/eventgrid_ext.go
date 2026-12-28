@@ -47,23 +47,36 @@ func (s *Store) UpsertEventGridTopicMeta(sub, rg, name, propertiesJSON, skuJSON,
 	if tagsJSON == "" {
 		tagsJSON = "{}"
 	}
-	_, err := s.db.Exec(`
+	var existingSub, existingRG, existingName string
+	err := s.db.QueryRow(`
+SELECT subscription_id, resource_group, name FROM eventgrid_topic_meta
+WHERE subscription_id = ? COLLATE NOCASE AND resource_group = ? COLLATE NOCASE AND name = ? COLLATE NOCASE
+LIMIT 1`, sub, rg, name).Scan(&existingSub, &existingRG, &existingName)
+	if err == nil {
+		_, err = s.db.Exec(`
+UPDATE eventgrid_topic_meta SET properties_json = ?, sku_json = ?, tags_json = ?
+WHERE subscription_id = ? AND resource_group = ? AND name = ?`,
+			propertiesJSON, skuJSON, tagsJSON, existingSub, existingRG, existingName)
+		return err
+	}
+	if err != sql.ErrNoRows {
+		return err
+	}
+	_, err = s.db.Exec(`
 INSERT INTO eventgrid_topic_meta (subscription_id, resource_group, name, properties_json, sku_json, tags_json)
-VALUES (?, ?, ?, ?, ?, ?)
-ON CONFLICT(subscription_id, resource_group, name) DO UPDATE SET
-  properties_json=excluded.properties_json,
-  sku_json=excluded.sku_json,
-  tags_json=excluded.tags_json`,
+VALUES (?, ?, ?, ?, ?, ?)`,
 		sub, rg, name, propertiesJSON, skuJSON, tagsJSON)
 	return err
 }
 
-// GetEventGridTopicInScope loads a topic by exact subscription/resource group/name.
+// GetEventGridTopicInScope loads a topic by subscription/resource group/name,
+// matching identifiers case-insensitively and returning the stored casing.
 func (s *Store) GetEventGridTopicInScope(sub, rg, name string) (EventGridTopicMeta, bool, error) {
-	row := EventGridTopicMeta{SubscriptionID: sub, ResourceGroup: rg, Name: name}
+	row := EventGridTopicMeta{}
 	err := s.db.QueryRow(`
-SELECT location FROM eventgrid_topics
-WHERE subscription_id = ? AND resource_group = ? AND name = ?`, sub, rg, name).Scan(&row.Location)
+SELECT subscription_id, resource_group, name, location FROM eventgrid_topics
+WHERE subscription_id = ? COLLATE NOCASE AND resource_group = ? COLLATE NOCASE AND name = ? COLLATE NOCASE
+LIMIT 1`, sub, rg, name).Scan(&row.SubscriptionID, &row.ResourceGroup, &row.Name, &row.Location)
 	if err == sql.ErrNoRows {
 		return EventGridTopicMeta{}, false, nil
 	}
@@ -76,7 +89,8 @@ WHERE subscription_id = ? AND resource_group = ? AND name = ?`, sub, rg, name).S
 	var p, sk, tags sql.NullString
 	err = s.db.QueryRow(`
 SELECT properties_json, sku_json, tags_json FROM eventgrid_topic_meta
-WHERE subscription_id = ? AND resource_group = ? AND name = ?`, sub, rg, name).Scan(&p, &sk, &tags)
+WHERE subscription_id = ? COLLATE NOCASE AND resource_group = ? COLLATE NOCASE AND name = ? COLLATE NOCASE
+LIMIT 1`, row.SubscriptionID, row.ResourceGroup, row.Name).Scan(&p, &sk, &tags)
 	if err == nil {
 		if p.Valid {
 			row.PropertiesJSON = p.String
@@ -95,10 +109,10 @@ WHERE subscription_id = ? AND resource_group = ? AND name = ?`, sub, rg, name).S
 
 // ListEventGridTopics lists topics in a subscription, optionally constrained to one resource group.
 func (s *Store) ListEventGridTopics(sub, rg string) ([]EventGridTopicMeta, error) {
-	q := `SELECT subscription_id, resource_group, name, location FROM eventgrid_topics WHERE subscription_id = ?`
+	q := `SELECT subscription_id, resource_group, name, location FROM eventgrid_topics WHERE subscription_id = ? COLLATE NOCASE`
 	args := []any{sub}
 	if strings.TrimSpace(rg) != "" {
-		q += ` AND resource_group = ?`
+		q += ` AND resource_group = ? COLLATE NOCASE`
 		args = append(args, rg)
 	}
 	q += ` ORDER BY resource_group, name`
@@ -132,12 +146,20 @@ func (s *Store) ListEventGridTopics(sub, rg string) ([]EventGridTopicMeta, error
 
 // DeleteEventGridTopic removes a topic and its subscriptions.
 func (s *Store) DeleteEventGridTopic(sub, rg, name string) (bool, error) {
+	row, ok, err := s.GetEventGridTopicInScope(sub, rg, name)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.Exec(`DELETE FROM eventgrid_topics WHERE subscription_id = ? AND resource_group = ? AND name = ?`, sub, rg, name)
+	res, err := tx.Exec(`DELETE FROM eventgrid_topics WHERE subscription_id = ? AND resource_group = ? AND name = ?`,
+		row.SubscriptionID, row.ResourceGroup, row.Name)
 	if err != nil {
 		return false, err
 	}
@@ -145,16 +167,21 @@ func (s *Store) DeleteEventGridTopic(sub, rg, name string) (bool, error) {
 	if n == 0 {
 		return false, nil
 	}
-	scope := "/subscriptions/" + sub + "/resourceGroups/" + rg + "/providers/Microsoft.EventGrid/topics/" + name
-	if _, err := tx.Exec(`DELETE FROM eventgrid_subscription_meta WHERE source_scope = ? OR (topic = ? AND subscription_id = ? AND resource_group = ?)`,
-		scope, name, sub, rg); err != nil {
+	scope := "/subscriptions/" + row.SubscriptionID + "/resourceGroups/" + row.ResourceGroup +
+		"/providers/Microsoft.EventGrid/topics/" + row.Name
+	if _, err := tx.Exec(`DELETE FROM eventgrid_subscription_meta
+WHERE source_scope = ? COLLATE NOCASE
+   OR (topic = ? COLLATE NOCASE AND subscription_id = ? COLLATE NOCASE AND resource_group = ? COLLATE NOCASE)`,
+		scope, row.Name, row.SubscriptionID, row.ResourceGroup); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`DELETE FROM eventgrid_subscriptions WHERE topic = ? AND NOT EXISTS (
-  SELECT 1 FROM eventgrid_subscription_meta m WHERE m.topic = eventgrid_subscriptions.topic AND m.name = eventgrid_subscriptions.name)`, name); err != nil {
+	if _, err := tx.Exec(`DELETE FROM eventgrid_subscriptions WHERE topic = ? COLLATE NOCASE AND NOT EXISTS (
+  SELECT 1 FROM eventgrid_subscription_meta m
+  WHERE lower(m.topic) = lower(eventgrid_subscriptions.topic) AND lower(m.name) = lower(eventgrid_subscriptions.name))`, row.Name); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`DELETE FROM eventgrid_topic_meta WHERE subscription_id = ? AND resource_group = ? AND name = ?`, sub, rg, name); err != nil {
+	if _, err := tx.Exec(`DELETE FROM eventgrid_topic_meta WHERE subscription_id = ? AND resource_group = ? AND name = ?`,
+		row.SubscriptionID, row.ResourceGroup, row.Name); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -192,36 +219,58 @@ func (s *Store) UpsertEventGridSubscriptionMeta(m EventGridSubscriptionMeta) err
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`
+	var existingScope, existingName string
+	err = tx.QueryRow(`
+SELECT source_scope, name FROM eventgrid_subscription_meta
+WHERE source_scope = ? COLLATE NOCASE AND name = ? COLLATE NOCASE LIMIT 1`,
+		m.SourceScope, m.Name).Scan(&existingScope, &existingName)
+	if err == nil {
+		m.SourceScope = existingScope
+		m.Name = existingName
+		if _, err := tx.Exec(`
+UPDATE eventgrid_subscription_meta SET
+  topic=?, subscription_id=?, resource_group=?, endpoint_type=?, destination_url=?,
+  filter_json=?, event_delivery_schema=?, labels_json=?, retry_policy_json=?, expiration_time_utc=?,
+  provisioning_state=?, updated_at=?
+WHERE source_scope=? AND name=?`,
+			m.Topic, m.SubscriptionID, m.ResourceGroup, m.EndpointType, m.DestinationURL,
+			m.FilterJSON, m.EventDeliverySchema, m.LabelsJSON, m.RetryPolicyJSON, m.ExpirationTimeUTC,
+			m.ProvisioningState, m.UpdatedAt, m.SourceScope, m.Name); err != nil {
+			return err
+		}
+	} else if err == sql.ErrNoRows {
+		if _, err := tx.Exec(`
 INSERT INTO eventgrid_subscription_meta (
   source_scope, name, topic, subscription_id, resource_group, endpoint_type, destination_url,
   filter_json, event_delivery_schema, labels_json, retry_policy_json, expiration_time_utc,
   provisioning_state, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(source_scope, name) DO UPDATE SET
-  topic=excluded.topic,
-  subscription_id=excluded.subscription_id,
-  resource_group=excluded.resource_group,
-  endpoint_type=excluded.endpoint_type,
-  destination_url=excluded.destination_url,
-  filter_json=excluded.filter_json,
-  event_delivery_schema=excluded.event_delivery_schema,
-  labels_json=excluded.labels_json,
-  retry_policy_json=excluded.retry_policy_json,
-  expiration_time_utc=excluded.expiration_time_utc,
-  provisioning_state=excluded.provisioning_state,
-  updated_at=excluded.updated_at`,
-		m.SourceScope, m.Name, m.Topic, m.SubscriptionID, m.ResourceGroup, m.EndpointType, m.DestinationURL,
-		m.FilterJSON, m.EventDeliverySchema, m.LabelsJSON, m.RetryPolicyJSON, m.ExpirationTimeUTC,
-		m.ProvisioningState, m.CreatedAt, m.UpdatedAt); err != nil {
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			m.SourceScope, m.Name, m.Topic, m.SubscriptionID, m.ResourceGroup, m.EndpointType, m.DestinationURL,
+			m.FilterJSON, m.EventDeliverySchema, m.LabelsJSON, m.RetryPolicyJSON, m.ExpirationTimeUTC,
+			m.ProvisioningState, m.CreatedAt, m.UpdatedAt); err != nil {
+			return err
+		}
+	} else {
 		return err
 	}
 	if m.Topic != "" {
-		if _, err := tx.Exec(`
+		var legacyTopic, legacyName string
+		err = tx.QueryRow(`
+SELECT topic, name FROM eventgrid_subscriptions
+WHERE topic = ? COLLATE NOCASE AND name = ? COLLATE NOCASE LIMIT 1`,
+			m.Topic, m.Name).Scan(&legacyTopic, &legacyName)
+		if err == nil {
+			if _, err := tx.Exec(`UPDATE eventgrid_subscriptions SET destination_url=?, filter_json=?
+WHERE topic=? AND name=?`, m.DestinationURL, m.FilterJSON, legacyTopic, legacyName); err != nil {
+				return err
+			}
+		} else if err == sql.ErrNoRows {
+			if _, err := tx.Exec(`
 INSERT INTO eventgrid_subscriptions (topic, name, destination_url, filter_json)
-VALUES (?, ?, ?, ?)
-ON CONFLICT(topic, name) DO UPDATE SET destination_url=excluded.destination_url, filter_json=excluded.filter_json`,
-			m.Topic, m.Name, m.DestinationURL, m.FilterJSON); err != nil {
+VALUES (?, ?, ?, ?)`, m.Topic, m.Name, m.DestinationURL, m.FilterJSON); err != nil {
+				return err
+			}
+		} else {
 			return err
 		}
 	}
@@ -240,9 +289,11 @@ const eventGridSubMetaCols = `source_scope, name, topic, subscription_id, resour
  destination_url, filter_json, event_delivery_schema, labels_json, retry_policy_json,
  expiration_time_utc, provisioning_state, created_at, updated_at`
 
-// GetEventGridSubscriptionMeta loads one event subscription at an exact source scope.
+// GetEventGridSubscriptionMeta loads one event subscription at a source scope.
 func (s *Store) GetEventGridSubscriptionMeta(sourceScope, name string) (EventGridSubscriptionMeta, bool, error) {
-	row := s.db.QueryRow(`SELECT `+eventGridSubMetaCols+` FROM eventgrid_subscription_meta WHERE source_scope = ? AND name = ?`, sourceScope, name)
+	row := s.db.QueryRow(`SELECT `+eventGridSubMetaCols+`
+FROM eventgrid_subscription_meta WHERE source_scope = ? COLLATE NOCASE AND name = ? COLLATE NOCASE`,
+		sourceScope, name)
 	m, err := scanEventGridSubscription(row)
 	if err == sql.ErrNoRows {
 		return EventGridSubscriptionMeta{}, false, nil
@@ -253,9 +304,10 @@ func (s *Store) GetEventGridSubscriptionMeta(sourceScope, name string) (EventGri
 	return m, true, nil
 }
 
-// ListEventGridSubscriptionsBySource lists subscriptions at one exact source scope.
+// ListEventGridSubscriptionsBySource lists subscriptions at one source scope.
 func (s *Store) ListEventGridSubscriptionsBySource(sourceScope string) ([]EventGridSubscriptionMeta, error) {
-	rows, err := s.db.Query(`SELECT `+eventGridSubMetaCols+` FROM eventgrid_subscription_meta WHERE source_scope = ? ORDER BY name`, sourceScope)
+	rows, err := s.db.Query(`SELECT `+eventGridSubMetaCols+`
+FROM eventgrid_subscription_meta WHERE source_scope = ? COLLATE NOCASE ORDER BY name`, sourceScope)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +326,7 @@ func (s *Store) ListEventGridSubscriptionsBySource(sourceScope string) ([]EventG
 // ListEventGridSubscriptionsInResourceGroup lists RG-level subscriptions and subscriptions on topics in the RG.
 func (s *Store) ListEventGridSubscriptionsInResourceGroup(sub, rg string) ([]EventGridSubscriptionMeta, error) {
 	rows, err := s.db.Query(`SELECT `+eventGridSubMetaCols+` FROM eventgrid_subscription_meta
-WHERE subscription_id = ? AND resource_group = ? ORDER BY source_scope, name`, sub, rg)
+WHERE subscription_id = ? COLLATE NOCASE AND resource_group = ? COLLATE NOCASE ORDER BY source_scope, name`, sub, rg)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +344,8 @@ WHERE subscription_id = ? AND resource_group = ? ORDER BY source_scope, name`, s
 
 // ListEventGridSubscriptionsInSubscription lists all subscriptions in a subscription.
 func (s *Store) ListEventGridSubscriptionsInSubscription(sub string) ([]EventGridSubscriptionMeta, error) {
-	rows, err := s.db.Query(`SELECT `+eventGridSubMetaCols+` FROM eventgrid_subscription_meta WHERE subscription_id = ? ORDER BY source_scope, name`, sub)
+	rows, err := s.db.Query(`SELECT `+eventGridSubMetaCols+`
+FROM eventgrid_subscription_meta WHERE subscription_id = ? COLLATE NOCASE ORDER BY source_scope, name`, sub)
 	if err != nil {
 		return nil, err
 	}
@@ -322,12 +375,13 @@ func (s *Store) DeleteEventGridSubscriptionMeta(sourceScope, name string) (bool,
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM eventgrid_subscription_meta WHERE source_scope = ? AND name = ?`, sourceScope, name); err != nil {
+	if _, err := tx.Exec(`DELETE FROM eventgrid_subscription_meta WHERE source_scope = ? AND name = ?`, m.SourceScope, m.Name); err != nil {
 		return false, err
 	}
 	if m.Topic != "" {
 		if _, err := tx.Exec(`DELETE FROM eventgrid_subscriptions WHERE topic = ? AND name = ? AND NOT EXISTS (
-SELECT 1 FROM eventgrid_subscription_meta WHERE topic = ? AND name = ?)`, m.Topic, name, m.Topic, name); err != nil {
+SELECT 1 FROM eventgrid_subscription_meta WHERE lower(topic) = lower(?) AND lower(name) = lower(?))`,
+			m.Topic, m.Name, m.Topic, m.Name); err != nil {
 			return false, err
 		}
 	}
@@ -348,7 +402,7 @@ func (s *Store) ListEventGridDeliverySubscriptions(sub, rg, topic string) ([]Eve
 	seen := make(map[string]struct{}, len(metaRows))
 	out := make([]EventGridSubscriptionMeta, 0, len(metaRows))
 	for _, m := range metaRows {
-		seen[m.Name] = struct{}{}
+		seen[strings.ToLower(m.Name)] = struct{}{}
 		out = append(out, m)
 	}
 	legacy, err := s.ListEventGridSubscriptions(topic)
@@ -356,7 +410,7 @@ func (s *Store) ListEventGridDeliverySubscriptions(sub, rg, topic string) ([]Eve
 		return nil, err
 	}
 	for _, row := range legacy {
-		if _, ok := seen[row.Name]; ok {
+		if _, ok := seen[strings.ToLower(row.Name)]; ok {
 			continue
 		}
 		out = append(out, EventGridSubscriptionMeta{

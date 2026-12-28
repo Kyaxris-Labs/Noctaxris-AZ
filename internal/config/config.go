@@ -20,6 +20,7 @@ const (
 	EnvLogsInject             = "NOCTAXRIS_AZ_LOGS_INJECT"
 	EnvDefenderInject         = "NOCTAXRIS_AZ_DEFENDER_INJECT"
 	EnvStripProduct           = "NOCTAXRIS_AZ_STRIP_PRODUCT"
+	EnvOrganization           = "NOCTAXRIS_AZ_ORGANIZATION"
 	EnvIMDSTrustedCIDR        = "NOCTAXRIS_AZ_IMDS_TRUSTED_CIDR"
 	EnvPublicURL              = "NOCTAXRIS_AZ_PUBLIC_URL"
 	EnvTLSAuto                = "NOCTAXRIS_AZ_TLS_AUTO"
@@ -38,8 +39,8 @@ const (
 
 	productOpsPathPrefix = "/_noctaxris-az"
 	labOpsPathPrefix     = "/_lab"
-	productLabDisplay    = "Noctaxris-AZ Lab"
-	stripLabDisplay      = "Lab"
+	defaultOrganization  = "Contoso"
+	defaultOrgDomainBase = "contoso"
 	productLabCACN       = "Noctaxris-AZ Lab CA"
 	stripLabCACN         = "Lab CA"
 	productLabCAOrg      = "Noctaxris-AZ"
@@ -85,6 +86,8 @@ type Config struct {
 	DefenderInject bool
 	// StripProduct hides product-branded ops paths and display labels (default off).
 	StripProduct bool
+	// Organization overrides the tenant, directory, and subscription display name.
+	Organization string
 	// DisableDefaultUsers skips seeding lab-admin@lab.local / lab-user@lab.local.
 	DisableDefaultUsers bool
 	// LabOIDCIssuer pins the lab OIDC issuer identity URL (issuer and minted iss).
@@ -122,6 +125,7 @@ func LoadFromEnv() (Config, error) {
 		LogsInject:             envTruthy(EnvLogsInject),
 		DefenderInject:         envTruthy(EnvDefenderInject),
 		StripProduct:           envTruthy(EnvStripProduct),
+		Organization:           strings.TrimSpace(getenv(EnvOrganization, "")),
 		DisableDefaultUsers:    DefaultUsersDisabled(),
 		LabOIDCIssuer:          strings.TrimSpace(getenv(EnvLabOIDCIssuer, "")),
 	}
@@ -276,20 +280,78 @@ func (c Config) VersionPath() string {
 	return c.OpsPathPrefix() + "/version"
 }
 
-// LabDisplayName is the subscription/tenant/org display name for the process environment.
-func LabDisplayName() string {
-	if StripProductEnabled() {
-		return stripLabDisplay
+// OrganizationName is the neutral tenant/directory/subscription display name
+// for the process environment. NOCTAXRIS_AZ_ORGANIZATION overrides the default.
+func OrganizationName() string {
+	if v := normalizeOrganizationName(os.Getenv(EnvOrganization)); v != "" {
+		return v
 	}
-	return productLabDisplay
+	return defaultOrganization
 }
 
-// LabDisplayName is the subscription/tenant/org display name for this config.
-func (c Config) LabDisplayName() string {
-	if c.StripProduct {
-		return stripLabDisplay
+// OrganizationName is the neutral tenant/directory/subscription display name
+// for this config.
+func (c Config) OrganizationName() string {
+	if v := normalizeOrganizationName(c.Organization); v != "" {
+		return v
 	}
-	return productLabDisplay
+	if v := normalizeOrganizationName(os.Getenv(EnvOrganization)); v != "" {
+		return v
+	}
+	return defaultOrganization
+}
+
+// OrganizationDomain is the default verified domain derived from OrganizationName.
+func OrganizationDomain() string {
+	return organizationDomainFor(OrganizationName())
+}
+
+// OrganizationDomain is the default verified domain derived from this config's organization.
+func (c Config) OrganizationDomain() string {
+	return organizationDomainFor(c.OrganizationName())
+}
+
+func normalizeOrganizationName(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	// Keep display strings single-line and bound their size.
+	if len(raw) > 128 {
+		raw = raw[:128]
+	}
+	raw = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		return r
+	}, raw)
+	return strings.TrimSpace(raw)
+}
+
+func organizationDomainFor(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(name) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	base := b.String()
+	if base == "" {
+		base = defaultOrgDomainBase
+	}
+	return base + ".onmicrosoft.com"
+}
+
+// LabDisplayName is retained for callers that seed subscription display names.
+// It now returns the neutral organization display name.
+func LabDisplayName() string {
+	return OrganizationName()
+}
+
+// LabDisplayName returns the neutral organization display name for this config.
+func (c Config) LabDisplayName() string {
+	return c.OrganizationName()
 }
 
 // LabCACommonName is the lab CA certificate CN for the process environment.
@@ -455,13 +517,17 @@ func (c Config) RequestOrigin(r *http.Request) string {
 	return c.PublicBase()
 }
 
-// OriginFromRequest is scheme://host from r. Scheme is http unless r.TLS is set.
-// An empty or rejected Host returns an empty string.
+// OriginFromRequest is scheme://host from r. X-Forwarded-Host and
+// X-Forwarded-Proto take precedence when they carry a valid value. Scheme is
+// http unless r.TLS is set. An empty or rejected Host returns an empty string.
 func OriginFromRequest(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
 	host := strings.TrimSpace(r.Host)
+	if forwarded := firstForwardedValue(r.Header.Get("X-Forwarded-Host")); forwarded != "" {
+		host = forwarded
+	}
 	if !advertisedHostOK(host) {
 		return ""
 	}
@@ -469,7 +535,17 @@ func OriginFromRequest(r *http.Request) string {
 	if r.TLS != nil {
 		scheme = "https"
 	}
+	if forwarded := strings.ToLower(firstForwardedValue(r.Header.Get("X-Forwarded-Proto"))); forwarded == "http" || forwarded == "https" {
+		scheme = forwarded
+	}
 	return scheme + "://" + host
+}
+
+func firstForwardedValue(raw string) string {
+	if idx := strings.IndexByte(raw, ','); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.TrimSpace(raw)
 }
 
 // RewriteLoopbackOrigin replaces scheme and host when raw is an absolute URL whose host is loopback.

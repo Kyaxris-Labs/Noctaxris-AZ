@@ -2,9 +2,14 @@ package store
 
 import (
 	"database/sql"
+	"time"
 
 	"github.com/google/uuid"
 )
+
+func acrNow() string {
+	return time.Now().UTC().Format(time.RFC3339Nano)
+}
 
 // CreateACRUpload starts a Registry V2 blob upload session.
 func (s *Store) CreateACRUpload(name string) (id string, err error) {
@@ -42,9 +47,9 @@ func (s *Store) FinishACRUpload(id, digest string, content []byte, contentType s
 		return err
 	}
 	if _, err := tx.Exec(`
-INSERT INTO acr_blobs (digest, content, content_type) VALUES (?, ?, ?)
+INSERT INTO acr_blobs (digest, content, content_type, created_at) VALUES (?, ?, ?, ?)
 ON CONFLICT(digest) DO UPDATE SET content=excluded.content, content_type=excluded.content_type`,
-		digest, content, contentType); err != nil {
+		digest, content, contentType, acrNow()); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM acr_uploads WHERE uuid = ?`, id); err != nil {
@@ -59,9 +64,9 @@ func (s *Store) PutACRBlob(digest string, content []byte, contentType string) er
 		contentType = "application/octet-stream"
 	}
 	_, err := s.db.Exec(`
-INSERT INTO acr_blobs (digest, content, content_type) VALUES (?, ?, ?)
+INSERT INTO acr_blobs (digest, content, content_type, created_at) VALUES (?, ?, ?, ?)
 ON CONFLICT(digest) DO UPDATE SET content=excluded.content, content_type=excluded.content_type`,
-		digest, content, contentType)
+		digest, content, contentType, acrNow())
 	return err
 }
 
@@ -83,11 +88,13 @@ func (s *Store) PutACRManifest(name, reference, digest string, content []byte, m
 	if mediaType == "" {
 		mediaType = "application/vnd.docker.distribution.manifest.v2+json"
 	}
+	now := acrNow()
 	_, err := s.db.Exec(`
-INSERT INTO acr_manifests (name, reference, digest, content, media_type)
-VALUES (?, ?, ?, ?, ?)
-ON CONFLICT(name, reference) DO UPDATE SET digest=excluded.digest, content=excluded.content, media_type=excluded.media_type`,
-		name, reference, digest, content, mediaType)
+INSERT INTO acr_manifests (name, reference, digest, content, media_type, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(name, reference) DO UPDATE SET
+  digest=excluded.digest, content=excluded.content, media_type=excluded.media_type, updated_at=excluded.updated_at`,
+		name, reference, digest, content, mediaType, now, now)
 	return err
 }
 

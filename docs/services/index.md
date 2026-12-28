@@ -15,10 +15,10 @@ Implemented lab surface on `127.0.0.1:4599` (HTTP), `127.0.0.1:5671` (AMQPS), an
 | Azure SQL | lab | [azuresql.md](azuresql.md) | Server ARM + connection theatre |
 | PostgreSQL | lab | [postgres.md](postgres.md) | Flexible server ARM + theatre |
 | Redis | lab | [rediscache.md](rediscache.md) | Cache ARM + theatre |
-| ACR | lab | [acr.md](acr.md) | Registry ARM + admin credentials/password grant; V2 on :4599; registry-host-scoped manifests; V1 metadata (`_tags`/`_manifests`) for Azure CLI; AcrPull pull-only |
+| ACR | lab | [acr.md](acr.md) | Registry ARM + admin credentials/password grant; V2 on :4599; registry-host-scoped manifests with `*.azurecr.io` and Azure CLI suffix-host (`nip.io`) resolution; V1 metadata (`_tags`/`_manifests`) with real timestamps, per-caller attributes, and signed state; AcrPull pull-only |
 | Service Bus | lab | [servicebus.md](servicebus.md) | Queues/topics + AMQP 1.0 over AMQPS `:5671` (plaintext `:5672` fallback), SASL/CBS with entity-scoped SAS rules (Send/Listen/Manage); `azure-servicebus` SDK and Azure CLI compatible; missing entity `MessagingEntityNotFound`; connectionString via listKeys |
 | Event Hubs | lab | [eventhubs.md](eventhubs.md) | Namespaces/hubs/consumer groups + AMQP 1.0 over AMQPS `:5671` (shared Service Bus multiplex; plaintext `:5672` fallback), SAS rules or AAD `https://eventhubs.azure.net` with Data Sender/Receiver/Owner; `$management`, partitions, retained non-destructive reads; `azure-eventhub` SDK and Azure CLI compatible; `disableLocalAuth` blocks SAS |
-| Event Grid | lab | [eventgrid.md](eventgrid.md) | Topics + allowlisted egress delivery |
+| Event Grid | lab | [eventgrid.md](eventgrid.md) | Topics + event subscriptions (case-insensitive ARM lookups, extension-resource IDs), `listKeys`/data-plane publish with Event Grid Data Sender or access key, filters and allowlisted egress delivery |
 | Virtual Network | lab | [network.md](network.md) | VNet ARM lite |
 | NSG / NIC | lab | [nsg.md](nsg.md) / [nic.md](nic.md) | ARM lite |
 | Virtual Machines | lab | [virtualmachines.md](virtualmachines.md) | Lifecycle theatre |

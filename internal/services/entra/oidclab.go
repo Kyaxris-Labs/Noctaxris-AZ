@@ -65,11 +65,13 @@ func (s *Service) handleLabOIDCToken(w http.ResponseWriter, r *http.Request) {
 		azerrors.WriteOAuth(w, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be client_credentials")
 		return
 	}
-	subject := strings.TrimSpace(r.Form.Get("subject"))
+	// Preserve the subject exactly. Trimming would turn a subject with
+	// trailing whitespace into a different credential match target.
+	subject := r.Form.Get("subject")
 	if subject == "" {
-		subject = strings.TrimSpace(r.Form.Get("sub"))
+		subject = r.Form.Get("sub")
 	}
-	if subject == "" {
+	if strings.TrimSpace(subject) == "" {
 		azerrors.WriteOAuth(w, http.StatusBadRequest, "invalid_request", "subject is required")
 		return
 	}

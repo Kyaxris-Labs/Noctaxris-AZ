@@ -44,7 +44,19 @@ func TestRoleAssignmentListGetDeleteErrors(t *testing.T) {
 		t.Fatalf("unauth list status=%d", rec.Code)
 	}
 
-	putPath := "/subscriptions/" + sub + "/providers/Microsoft.Authorization/roleAssignments/ra-bad?api-version=2022-04-01"
+	badNamePath := "/subscriptions/" + sub + "/providers/Microsoft.Authorization/roleAssignments/not-a-guid?api-version=2022-04-01"
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, badNamePath, strings.NewReader(`{"properties":{"roleDefinitionId":"`+authz.RoleReader+`","principalId":"sp-list-1"}}`))
+	req.Header.Set("Authorization", "Bearer "+rootToken)
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "InvalidRoleAssignmentName") {
+		t.Fatalf("non-guid role assignment name status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	nameSub := testRoleAssignmentName(11)
+	nameRG := testRoleAssignmentName(12)
+	putPath := "/subscriptions/" + sub + "/providers/Microsoft.Authorization/roleAssignments/" + nameSub + "?api-version=2022-04-01"
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPut, putPath, strings.NewReader(`{`))
 	req.Header.Set("Authorization", "Bearer "+rootToken)
@@ -64,8 +76,7 @@ func TestRoleAssignmentListGetDeleteErrors(t *testing.T) {
 
 	body := `{"properties":{"roleDefinitionId":"` + authz.RoleReader + `","principalId":"sp-list-1"}}`
 	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodPut,
-		"/subscriptions/"+sub+"/providers/Microsoft.Authorization/roleAssignments/ra-sub?api-version=2022-04-01",
+	req = httptest.NewRequest(http.MethodPut, putPath,
 		strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+rootToken)
 	req.Header.Set("Content-Type", "application/json")
@@ -76,7 +87,7 @@ func TestRoleAssignmentListGetDeleteErrors(t *testing.T) {
 	bodyRG := `{"properties":{"roleDefinitionId":"` + authz.RoleContributor + `","principalId":"sp-list-2","principalType":"User"}}`
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPut,
-		"/subscriptions/"+sub+"/resourceGroups/rg-lab/providers/Microsoft.Authorization/roleAssignments/ra-rg?api-version=2022-04-01",
+		"/subscriptions/"+sub+"/resourceGroups/rg-lab/providers/Microsoft.Authorization/roleAssignments/"+nameRG+"?api-version=2022-04-01",
 		strings.NewReader(bodyRG))
 	req.Header.Set("Authorization", "Bearer "+rootToken)
 	req.Header.Set("Content-Type", "application/json")
@@ -118,7 +129,7 @@ func TestRoleAssignmentListGetDeleteErrors(t *testing.T) {
 		t.Fatalf("rg list %#v", list)
 	}
 
-	getRG := "/subscriptions/" + sub + "/resourceGroups/rg-lab/providers/Microsoft.Authorization/roleAssignments/ra-rg?api-version=2022-04-01"
+	getRG := "/subscriptions/" + sub + "/resourceGroups/rg-lab/providers/Microsoft.Authorization/roleAssignments/" + nameRG + "?api-version=2022-04-01"
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, getRG, nil)
 	req.Header.Set("Authorization", "Bearer "+rootToken)
@@ -128,7 +139,7 @@ func TestRoleAssignmentListGetDeleteErrors(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet,
-		"/subscriptions/"+sub+"/resourceGroups/rg-lab/providers/Microsoft.Authorization/roleAssignments/missing?api-version=2022-04-01", nil)
+		"/subscriptions/"+sub+"/resourceGroups/rg-lab/providers/Microsoft.Authorization/roleAssignments/"+testRoleAssignmentName(19)+"?api-version=2022-04-01", nil)
 	req.Header.Set("Authorization", "Bearer "+rootToken)
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
@@ -152,7 +163,7 @@ func TestRoleAssignmentListGetDeleteErrors(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet,
-		"/subscriptions/"+sub+"/providers/Microsoft.Authorization/roleAssignments/missing?api-version=2022-04-01", nil)
+		"/subscriptions/"+sub+"/providers/Microsoft.Authorization/roleAssignments/"+testRoleAssignmentName(20)+"?api-version=2022-04-01", nil)
 	req.Header.Set("Authorization", "Bearer "+rootToken)
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {

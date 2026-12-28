@@ -32,19 +32,43 @@ func wantsAzureListXML(r *http.Request) bool {
 	return false
 }
 
-func serviceEndpoint(r *http.Request) string {
-	if r == nil {
-		return "http://127.0.0.1:4599/"
+func firstForwardedValue(raw string) string {
+	if i := strings.IndexByte(raw, ','); i >= 0 {
+		raw = raw[:i]
 	}
+	return strings.TrimSpace(raw)
+}
+
+// serviceEndpoint returns the blob/queue service endpoint advertised in XML
+// enumeration metadata, preferring explicit proxy forwarding headers and the
+// request origin. It never returns the internal listener address.
+func serviceEndpoint(r *http.Request, account, service string) string {
 	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
+	host := ""
+	if r != nil {
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		if proto := strings.ToLower(firstForwardedValue(r.Header.Get("X-Forwarded-Proto"))); proto == "http" || proto == "https" {
+			scheme = proto
+		}
+		if forwardedHost := firstForwardedValue(r.Header.Get("X-Forwarded-Host")); forwardedHost != "" {
+			host = forwardedHost
+		} else {
+			host = strings.TrimSpace(r.Host)
+		}
 	}
-	host := strings.TrimSpace(r.Host)
-	if host == "" {
-		host = "127.0.0.1:4599"
+	host = strings.TrimSuffix(strings.TrimSpace(host), "/")
+	if host != "" {
+		return scheme + "://" + host + "/"
 	}
-	return scheme + "://" + host + "/"
+	if strings.TrimSpace(account) == "" {
+		account = "account"
+	}
+	if strings.TrimSpace(service) == "" {
+		service = "blob"
+	}
+	return "https://" + account + "." + service + ".core.windows.net/"
 }
 
 type xmlBlobProperties struct {
@@ -91,7 +115,6 @@ func writeBlobEnumerationXMLRecords(w http.ResponseWriter, endpoint, container, 
 		MaxResults:    maxResults,
 		NextMarker:    "",
 	}
-	now := storageTimeNow()
 	for _, rec := range records {
 		if prefix != "" && !strings.HasPrefix(rec.Name, prefix) {
 			continue
@@ -103,15 +126,15 @@ func writeBlobEnumerationXMLRecords(w http.ResponseWriter, endpoint, container, 
 		out.Blobs.Blob = append(out.Blobs.Blob, xmlBlob{
 			Name: rec.Name,
 			Properties: xmlBlobProperties{
-				CreationTime:    now,
-				LastModified:    now,
+				CreationTime:    storageHTTPTime(rec.CreatedAt),
+				LastModified:    storageHTTPTime(rec.UpdatedAt),
 				Etag:            storageETagFor(rec.Content),
 				ContentLength:   int64(len(rec.Content)),
 				ContentType:     ct,
 				BlobType:        "BlockBlob",
 				LeaseStatus:     "unlocked",
 				LeaseState:      "available",
-				ServerEncrypted: false,
+				ServerEncrypted: true,
 			},
 		})
 	}
@@ -146,18 +169,17 @@ type xmlContainerResults struct {
 	NextMarker string        `xml:"NextMarker"`
 }
 
-func writeContainerEnumerationXML(w http.ResponseWriter, endpoint, account, prefix string, names []string) {
+func writeContainerEnumerationXML(w http.ResponseWriter, endpoint, account, prefix string, records []store.ContainerRecord) {
 	out := xmlContainerResults{ServiceEP: endpoint, Prefix: prefix, NextMarker: ""}
-	now := storageTimeNow()
-	for _, name := range names {
-		if prefix != "" && !strings.HasPrefix(name, prefix) {
+	for _, rec := range records {
+		if prefix != "" && !strings.HasPrefix(rec.Name, prefix) {
 			continue
 		}
 		out.Containers.Container = append(out.Containers.Container, xmlContainer{
-			Name: name,
+			Name: rec.Name,
 			Properties: xmlContainerProperties{
-				LastModified: now,
-				Etag:         storageETagForString(account, name),
+				LastModified: storageHTTPTime(rec.UpdatedAt),
+				Etag:         storageETagForString(account, rec.Name),
 				LeaseStatus:  "unlocked",
 				LeaseState:   "available",
 			},
@@ -166,8 +188,14 @@ func writeContainerEnumerationXML(w http.ResponseWriter, endpoint, account, pref
 	writeStorageXML(w, http.StatusOK, out)
 }
 
+type xmlQueueProperties struct {
+	LastModified string `xml:"Last-Modified"`
+	Etag         string `xml:"Etag"`
+}
+
 type xmlQueue struct {
-	Name string `xml:"Name"`
+	Name       string             `xml:"Name"`
+	Properties xmlQueueProperties `xml:"Properties,omitempty"`
 }
 
 type xmlQueues struct {
@@ -183,13 +211,19 @@ type xmlQueueResults struct {
 	NextMarker string    `xml:"NextMarker"`
 }
 
-func writeQueueEnumerationXML(w http.ResponseWriter, endpoint, prefix string, names []string) {
+func writeQueueEnumerationXML(w http.ResponseWriter, endpoint, account, prefix string, records []store.QueueRecord) {
 	out := xmlQueueResults{ServiceEP: endpoint, Prefix: prefix, NextMarker: ""}
-	for _, name := range names {
-		if prefix != "" && !strings.HasPrefix(name, prefix) {
+	for _, rec := range records {
+		if prefix != "" && !strings.HasPrefix(rec.Name, prefix) {
 			continue
 		}
-		out.Queues.Queue = append(out.Queues.Queue, xmlQueue{Name: name})
+		out.Queues.Queue = append(out.Queues.Queue, xmlQueue{
+			Name: rec.Name,
+			Properties: xmlQueueProperties{
+				LastModified: storageHTTPTime(rec.UpdatedAt),
+				Etag:         storageETagForString(account, "queue", rec.Name),
+			},
+		})
 	}
 	writeStorageXML(w, http.StatusOK, out)
 }

@@ -1,6 +1,6 @@
 package store
 
-const schemaVersion = 7
+const schemaVersion = 8
 
 const schema = `
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -84,12 +84,15 @@ CREATE TABLE IF NOT EXISTS storage_accounts (
   name TEXT NOT NULL,
   location TEXT NOT NULL DEFAULT 'eastus',
   account_key_sealed BLOB NOT NULL,
+  account_key2_sealed BLOB,
   PRIMARY KEY (subscription_id, resource_group, name)
 );
 
 CREATE TABLE IF NOT EXISTS blob_containers (
   account TEXT NOT NULL,
   name TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (account, name)
 );
 
@@ -99,12 +102,18 @@ CREATE TABLE IF NOT EXISTS blobs (
   name TEXT NOT NULL,
   content BLOB NOT NULL,
   content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  tags_json TEXT NOT NULL DEFAULT '{}',
   PRIMARY KEY (account, container, name)
 );
 
 CREATE TABLE IF NOT EXISTS storage_queues (
   account TEXT NOT NULL,
   name TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (account, name)
 );
 
@@ -177,6 +186,7 @@ CREATE TABLE IF NOT EXISTS servicebus_messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   namespace TEXT NOT NULL,
   queue TEXT NOT NULL,
+  sequence_number INTEGER NOT NULL DEFAULT 0,
   body BLOB NOT NULL,
   locked_until TEXT NOT NULL DEFAULT '',
   inserted_at TEXT NOT NULL,
@@ -188,6 +198,13 @@ CREATE TABLE IF NOT EXISTS servicebus_messages (
   raw_message BLOB,
   dead_letter_reason TEXT NOT NULL DEFAULT '',
   dead_letter_description TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS servicebus_entity_sequences (
+  namespace TEXT NOT NULL,
+  queue TEXT NOT NULL,
+  last_sequence INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (namespace, queue)
 );
 
 CREATE TABLE IF NOT EXISTS servicebus_auth_rules (
@@ -434,6 +451,9 @@ CREATE TABLE IF NOT EXISTS cosmos_accounts (
   name TEXT NOT NULL,
   location TEXT NOT NULL DEFAULT 'eastus',
   key_sealed BLOB NOT NULL,
+  secondary_key_sealed BLOB,
+  primary_readonly_key_sealed BLOB,
+  secondary_readonly_key_sealed BLOB,
   PRIMARY KEY (subscription_id, resource_group, name)
 );
 
@@ -651,7 +671,8 @@ CREATE TABLE IF NOT EXISTS diagnostic_settings (
 CREATE TABLE IF NOT EXISTS acr_blobs (
   digest TEXT PRIMARY KEY,
   content BLOB NOT NULL,
-  content_type TEXT NOT NULL DEFAULT 'application/octet-stream'
+  content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  created_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS acr_uploads (
@@ -666,6 +687,8 @@ CREATE TABLE IF NOT EXISTS acr_manifests (
   digest TEXT NOT NULL,
   content BLOB NOT NULL,
   media_type TEXT NOT NULL DEFAULT 'application/vnd.docker.distribution.manifest.v2+json',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (name, reference)
 );
 

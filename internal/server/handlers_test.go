@@ -270,5 +270,5 @@ func TestSmokeCoreARMPaths(t *testing.T) {
 	}
 	do(http.MethodPut, "/subscriptions/"+sub+"/resourcegroups/rg-ci/providers/Microsoft.KeyVault/vaults/kv-ci?api-version=2022-07-01",
 		`{"location":"eastus","properties":{}}`, "kv-ci")
-	do(http.MethodPut, "/keyvault/kv-ci/secrets/demo", `{"value":"smoke-core"}`, "demo")
+	do(http.MethodPut, "/keyvault/kv-ci/secrets/demo?api-version=7.4", `{"value":"smoke-core"}`, "demo")
 }

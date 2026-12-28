@@ -7,79 +7,255 @@ import (
 	"strings"
 )
 
-// UpsertCosmosAccount creates a Cosmos account with a sealed key.
-func (s *Store) UpsertCosmosAccount(sub, rg, name, location string) (primaryKey string, err error) {
-	if location == "" {
-		location = "eastus"
-	}
-	var sealed []byte
-	err = s.db.QueryRow(`
-SELECT key_sealed FROM cosmos_accounts
-WHERE subscription_id = ? AND resource_group = ? AND name = ?`, sub, rg, name).Scan(&sealed)
-	if err == nil {
-		raw, uerr := Unseal(s.master, sealed)
-		if uerr != nil {
-			return "", uerr
-		}
-		_, err = s.db.Exec(`
-UPDATE cosmos_accounts SET location = ? WHERE subscription_id = ? AND resource_group = ? AND name = ?`,
-			location, sub, rg, name)
-		return string(raw), err
-	}
-	if err != sql.ErrNoRows {
-		return "", err
-	}
+// CosmosAccountKeys holds the four distinct Cosmos DB master keys for an account.
+type CosmosAccountKeys struct {
+	Primary           string
+	Secondary         string
+	PrimaryReadOnly   string
+	SecondaryReadOnly string
+}
+
+func generateCosmosKey() (string, error) {
 	keyBytes := make([]byte, 32)
 	if _, err := rand.Read(keyBytes); err != nil {
 		return "", err
 	}
-	primaryKey = base64.StdEncoding.EncodeToString(keyBytes)
-	sealed, err = Seal(s.master, []byte(primaryKey))
+	return base64.StdEncoding.EncodeToString(keyBytes), nil
+}
+
+func unsealOptionalCosmosKey(s *Store, sealed []byte) (string, error) {
+	if len(sealed) == 0 {
+		return "", nil
+	}
+	raw, err := Unseal(s.master, sealed)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func uniqueCosmosKey(existing ...string) (string, error) {
+	for i := 0; i < 16; i++ {
+		key, err := generateCosmosKey()
+		if err != nil {
+			return "", err
+		}
+		dup := false
+		for _, e := range existing {
+			if e != "" && key == e {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			return key, nil
+		}
+	}
+	return generateCosmosKey()
+}
+
+// ensureCosmosAccountKeys unseals all four keys, generating and persisting any
+// missing legacy key columns so every key endpoint returns stable distinct keys.
+func (s *Store) ensureCosmosAccountKeys(sub, rg, name string, sealed1, sealed2, sealed3, sealed4 []byte) (CosmosAccountKeys, error) {
+	var keys CosmosAccountKeys
+	var err error
+	if keys.Primary, err = unsealOptionalCosmosKey(s, sealed1); err != nil {
+		return CosmosAccountKeys{}, err
+	}
+	if keys.Secondary, err = unsealOptionalCosmosKey(s, sealed2); err != nil {
+		return CosmosAccountKeys{}, err
+	}
+	if keys.PrimaryReadOnly, err = unsealOptionalCosmosKey(s, sealed3); err != nil {
+		return CosmosAccountKeys{}, err
+	}
+	if keys.SecondaryReadOnly, err = unsealOptionalCosmosKey(s, sealed4); err != nil {
+		return CosmosAccountKeys{}, err
+	}
+	changed := false
+	fill := func(dst *string) error {
+		if *dst != "" {
+			return nil
+		}
+		key, err := uniqueCosmosKey(keys.Primary, keys.Secondary, keys.PrimaryReadOnly, keys.SecondaryReadOnly)
+		if err != nil {
+			return err
+		}
+		*dst = key
+		changed = true
+		return nil
+	}
+	if keys.Primary == "" {
+		// Primary is always present on rows created by this store; generate for safety.
+		if err := fill(&keys.Primary); err != nil {
+			return CosmosAccountKeys{}, err
+		}
+	}
+	if err := fill(&keys.Secondary); err != nil {
+		return CosmosAccountKeys{}, err
+	}
+	if err := fill(&keys.PrimaryReadOnly); err != nil {
+		return CosmosAccountKeys{}, err
+	}
+	if err := fill(&keys.SecondaryReadOnly); err != nil {
+		return CosmosAccountKeys{}, err
+	}
+	if !changed {
+		return keys, nil
+	}
+	seal := func(v string) ([]byte, error) { return Seal(s.master, []byte(v)) }
+	s1, err := seal(keys.Primary)
+	if err != nil {
+		return CosmosAccountKeys{}, err
+	}
+	s2, err := seal(keys.Secondary)
+	if err != nil {
+		return CosmosAccountKeys{}, err
+	}
+	s3, err := seal(keys.PrimaryReadOnly)
+	if err != nil {
+		return CosmosAccountKeys{}, err
+	}
+	s4, err := seal(keys.SecondaryReadOnly)
+	if err != nil {
+		return CosmosAccountKeys{}, err
+	}
+	_, err = s.db.Exec(`
+UPDATE cosmos_accounts
+SET key_sealed = ?, secondary_key_sealed = ?, primary_readonly_key_sealed = ?, secondary_readonly_key_sealed = ?
+WHERE subscription_id = ? AND resource_group = ? AND name = ?`, s1, s2, s3, s4, sub, rg, name)
+	if err != nil {
+		return CosmosAccountKeys{}, err
+	}
+	return keys, nil
+}
+
+func (s *Store) loadCosmosAccountKeysIn(sub, rg, name string) (location string, keys CosmosAccountKeys, ok bool, err error) {
+	var sealed1, sealed2, sealed3, sealed4 []byte
+	err = s.db.QueryRow(`
+SELECT location, key_sealed, secondary_key_sealed, primary_readonly_key_sealed, secondary_readonly_key_sealed
+FROM cosmos_accounts
+WHERE subscription_id = ? AND resource_group = ? AND name = ?`, sub, rg, name).
+		Scan(&location, &sealed1, &sealed2, &sealed3, &sealed4)
+	if err == sql.ErrNoRows {
+		return "", CosmosAccountKeys{}, false, nil
+	}
+	if err != nil {
+		return "", CosmosAccountKeys{}, false, err
+	}
+	keys, err = s.ensureCosmosAccountKeys(sub, rg, name, sealed1, sealed2, sealed3, sealed4)
+	if err != nil {
+		return "", CosmosAccountKeys{}, false, err
+	}
+	return location, keys, true, nil
+}
+
+// UpsertCosmosAccount creates a Cosmos account with four sealed master keys.
+// Updating an existing account preserves its keys and returns the primary key.
+func (s *Store) UpsertCosmosAccount(sub, rg, name, location string) (primaryKey string, err error) {
+	if location == "" {
+		location = "eastus"
+	}
+	if _, keys, ok, err := s.loadCosmosAccountKeysIn(sub, rg, name); err != nil {
+		return "", err
+	} else if ok {
+		if _, err := s.db.Exec(`
+UPDATE cosmos_accounts SET location = ? WHERE subscription_id = ? AND resource_group = ? AND name = ?`,
+			location, sub, rg, name); err != nil {
+			return "", err
+		}
+		return keys.Primary, nil
+	}
+	var keys CosmosAccountKeys
+	if keys.Primary, err = uniqueCosmosKey(); err != nil {
+		return "", err
+	}
+	if keys.Secondary, err = uniqueCosmosKey(keys.Primary); err != nil {
+		return "", err
+	}
+	if keys.PrimaryReadOnly, err = uniqueCosmosKey(keys.Primary, keys.Secondary); err != nil {
+		return "", err
+	}
+	if keys.SecondaryReadOnly, err = uniqueCosmosKey(keys.Primary, keys.Secondary, keys.PrimaryReadOnly); err != nil {
+		return "", err
+	}
+	seal := func(v string) ([]byte, error) { return Seal(s.master, []byte(v)) }
+	s1, err := seal(keys.Primary)
+	if err != nil {
+		return "", err
+	}
+	s2, err := seal(keys.Secondary)
+	if err != nil {
+		return "", err
+	}
+	s3, err := seal(keys.PrimaryReadOnly)
+	if err != nil {
+		return "", err
+	}
+	s4, err := seal(keys.SecondaryReadOnly)
 	if err != nil {
 		return "", err
 	}
 	_, err = s.db.Exec(`
-INSERT INTO cosmos_accounts (subscription_id, resource_group, name, location, key_sealed)
-VALUES (?, ?, ?, ?, ?)`, sub, rg, name, location, sealed)
-	return primaryKey, err
+INSERT INTO cosmos_accounts
+ (subscription_id, resource_group, name, location, key_sealed, secondary_key_sealed, primary_readonly_key_sealed, secondary_readonly_key_sealed)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, sub, rg, name, location, s1, s2, s3, s4)
+	return keys.Primary, err
 }
 
-// GetCosmosAccount loads account location and unsealed key.
+// GetCosmosAccount loads account location and primary key.
 func (s *Store) GetCosmosAccount(sub, rg, name string) (location, key string, ok bool, err error) {
-	var sealed []byte
-	err = s.db.QueryRow(`
-SELECT location, key_sealed FROM cosmos_accounts
-WHERE subscription_id = ? AND resource_group = ? AND name = ?`, sub, rg, name).Scan(&location, &sealed)
-	if err == sql.ErrNoRows {
-		return "", "", false, nil
-	}
-	if err != nil {
+	location, keys, ok, err := s.loadCosmosAccountKeysIn(sub, rg, name)
+	if err != nil || !ok {
 		return "", "", false, err
 	}
-	raw, err := Unseal(s.master, sealed)
-	if err != nil {
-		return "", "", false, err
-	}
-	return location, string(raw), true, nil
+	return location, keys.Primary, true, nil
+}
+
+// GetCosmosAccountKeys loads account location and all four master keys.
+func (s *Store) GetCosmosAccountKeys(sub, rg, name string) (location string, keys CosmosAccountKeys, ok bool, err error) {
+	return s.loadCosmosAccountKeysIn(sub, rg, name)
 }
 
 // GetCosmosAccountByName loads by account name.
 func (s *Store) GetCosmosAccountByName(name string) (sub, rg, location, key string, ok bool, err error) {
-	var sealed []byte
+	var sealed1, sealed2, sealed3, sealed4 []byte
 	err = s.db.QueryRow(`
-SELECT subscription_id, resource_group, location, key_sealed FROM cosmos_accounts WHERE name = ? LIMIT 1`, name).
-		Scan(&sub, &rg, &location, &sealed)
+SELECT subscription_id, resource_group, location, key_sealed, secondary_key_sealed,
+       primary_readonly_key_sealed, secondary_readonly_key_sealed
+FROM cosmos_accounts WHERE name = ? LIMIT 1`, name).
+		Scan(&sub, &rg, &location, &sealed1, &sealed2, &sealed3, &sealed4)
 	if err == sql.ErrNoRows {
 		return "", "", "", "", false, nil
 	}
 	if err != nil {
 		return "", "", "", "", false, err
 	}
-	raw, err := Unseal(s.master, sealed)
+	keys, err := s.ensureCosmosAccountKeys(sub, rg, name, sealed1, sealed2, sealed3, sealed4)
 	if err != nil {
 		return "", "", "", "", false, err
 	}
-	return sub, rg, location, string(raw), true, nil
+	return sub, rg, location, keys.Primary, true, nil
+}
+
+// GetCosmosAccountKeysByName loads all four keys by account name.
+func (s *Store) GetCosmosAccountKeysByName(name string) (sub, rg, location string, keys CosmosAccountKeys, ok bool, err error) {
+	var sealed1, sealed2, sealed3, sealed4 []byte
+	err = s.db.QueryRow(`
+SELECT subscription_id, resource_group, location, key_sealed, secondary_key_sealed,
+       primary_readonly_key_sealed, secondary_readonly_key_sealed
+FROM cosmos_accounts WHERE name = ? LIMIT 1`, name).
+		Scan(&sub, &rg, &location, &sealed1, &sealed2, &sealed3, &sealed4)
+	if err == sql.ErrNoRows {
+		return "", "", "", CosmosAccountKeys{}, false, nil
+	}
+	if err != nil {
+		return "", "", "", CosmosAccountKeys{}, false, err
+	}
+	keys, err = s.ensureCosmosAccountKeys(sub, rg, name, sealed1, sealed2, sealed3, sealed4)
+	if err != nil {
+		return "", "", "", CosmosAccountKeys{}, false, err
+	}
+	return sub, rg, location, keys, true, nil
 }
 
 // CosmosAccountRecord is a Cosmos DB ARM account row without key material.
@@ -124,6 +300,24 @@ func (s *Store) CreateCosmosDatabase(account, name string) error {
 	return err
 }
 
+// ListCosmosDatabases returns database names for an account.
+func (s *Store) ListCosmosDatabases(account string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT name FROM cosmos_databases WHERE account = ? ORDER BY name`, account)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
 // CreateCosmosContainer creates a container.
 func (s *Store) CreateCosmosContainer(account, database, name, partitionKey string) error {
 	partitionKey = strings.TrimSpace(partitionKey)
@@ -153,6 +347,32 @@ WHERE account = ? AND database_name = ? AND name = ?`, account, database, contai
 		return "", false, err
 	}
 	return partitionKey, true, nil
+}
+
+// CosmosContainerRecord is a stored container with its partition key path.
+type CosmosContainerRecord struct {
+	Name         string
+	PartitionKey string
+}
+
+// ListCosmosContainers returns containers and partition key paths for a database.
+func (s *Store) ListCosmosContainers(account, database string) ([]CosmosContainerRecord, error) {
+	rows, err := s.db.Query(`
+SELECT name, partition_key FROM cosmos_containers
+WHERE account = ? AND database_name = ? ORDER BY name`, account, database)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CosmosContainerRecord
+	for rows.Next() {
+		var rec CosmosContainerRecord
+		if err := rows.Scan(&rec.Name, &rec.PartitionKey); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
 }
 
 // UpsertCosmosItem upserts an item.

@@ -47,52 +47,52 @@ func TestKeyVaultMissingResourcesDecryptErrorsAndExportablePEM(t *testing.T) {
 		return rec
 	}
 
-	if rec := do(http.MethodPut, "/keyvault/missing/secrets/s1", `{"value":"x"}`); rec.Code != http.StatusNotFound {
+	if rec := do(http.MethodPut, "/keyvault/missing/secrets/s1?api-version=7.4", `{"value":"x"}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("missing vault put secret %d", rec.Code)
 	}
-	if rec := do(http.MethodPut, "/keyvault/kv1/secrets/s1", `{}`); rec.Code != http.StatusBadRequest {
+	if rec := do(http.MethodPut, "/keyvault/kv1/secrets/s1?api-version=7.4", `{}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("empty secret %d", rec.Code)
 	}
-	if rec := do(http.MethodDelete, "/keyvault/kv1/secrets/gone", ""); rec.Code != http.StatusNotFound {
+	if rec := do(http.MethodDelete, "/keyvault/kv1/secrets/gone?api-version=7.4", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("delete missing %d", rec.Code)
 	}
-	if rec := do(http.MethodPost, "/keyvault/kv1/deletedsecrets/gone/recover", ""); rec.Code != http.StatusNotFound {
+	if rec := do(http.MethodPost, "/keyvault/kv1/deletedsecrets/gone/recover?api-version=7.4", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("recover missing %d", rec.Code)
 	}
-	if rec := do(http.MethodPut, "/keyvault/missing/keys/k1", `{}`); rec.Code != http.StatusNotFound {
+	if rec := do(http.MethodPut, "/keyvault/missing/keys/k1?api-version=7.4", `{}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("missing vault put key %d", rec.Code)
 	}
-	if rec := do(http.MethodGet, "/keyvault/kv1/keys/missing", ""); rec.Code != http.StatusNotFound {
+	if rec := do(http.MethodGet, "/keyvault/kv1/keys/missing?api-version=7.4", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("missing key %d", rec.Code)
 	}
-	if rec := do(http.MethodPost, "/keyvault/kv1/keys/missing/encrypt", `{"value":"QQ=="}`); rec.Code != http.StatusNotFound {
+	if rec := do(http.MethodPost, "/keyvault/kv1/keys/missing/encrypt?api-version=7.4", `{"value":"QQ=="}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("encrypt missing %d", rec.Code)
 	}
-	if rec := do(http.MethodPost, "/keyvault/kv1/keys/missing/decrypt", `{"value":"QQ=="}`); rec.Code != http.StatusNotFound {
+	if rec := do(http.MethodPost, "/keyvault/kv1/keys/missing/decrypt?api-version=7.4", `{"value":"QQ=="}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("decrypt missing %d", rec.Code)
 	}
-	if rec := do(http.MethodGet, "/keyvault/kv1/certificates/missing", ""); rec.Code != http.StatusNotFound {
+	if rec := do(http.MethodGet, "/keyvault/kv1/certificates/missing?api-version=7.4", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("missing cert %d", rec.Code)
 	}
 
-	if rec := do(http.MethodPut, "/keyvault/kv1/keys/k1", `{}`); rec.Code != http.StatusOK {
+	if rec := do(http.MethodPut, "/keyvault/kv1/keys/k1?api-version=7.4", `{}`); rec.Code != http.StatusOK {
 		t.Fatalf("put key %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := do(http.MethodPost, "/keyvault/kv1/keys/k1/decrypt", `{}`); rec.Code != http.StatusBadRequest {
+	if rec := do(http.MethodPost, "/keyvault/kv1/keys/k1/decrypt?api-version=7.4", `{}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("decrypt empty %d", rec.Code)
 	}
-	if rec := do(http.MethodPost, "/keyvault/kv1/keys/k1/decrypt", `{"value":"!!!"}`); rec.Code != http.StatusBadRequest {
+	if rec := do(http.MethodPost, "/keyvault/kv1/keys/k1/decrypt?api-version=7.4", `{"value":"!!!"}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("decrypt bad b64 %d", rec.Code)
 	}
-	if rec := do(http.MethodPost, "/keyvault/kv1/keys/k1/decrypt", `{"value":"`+base64.StdEncoding.EncodeToString([]byte("short"))+`"}`); rec.Code != http.StatusBadRequest {
+	if rec := do(http.MethodPost, "/keyvault/kv1/keys/k1/decrypt?api-version=7.4", `{"value":"`+base64.StdEncoding.EncodeToString([]byte("short"))+`"}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("decrypt short %d", rec.Code)
 	}
 	junk := make([]byte, 48)
 	_, _ = rand.Read(junk)
-	if rec := do(http.MethodPost, "/keyvault/kv1/keys/k1/decrypt", `{"value":"`+base64.StdEncoding.EncodeToString(junk)+`"}`); rec.Code != http.StatusBadRequest {
+	if rec := do(http.MethodPost, "/keyvault/kv1/keys/k1/decrypt?api-version=7.4", `{"value":"`+base64.StdEncoding.EncodeToString(junk)+`"}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("decrypt garbage %d", rec.Code)
 	}
-	if rec := do(http.MethodPost, "/keyvault/kv1/keys/k1/encrypt", `{"value":"plain-text"}`); rec.Code != http.StatusOK {
+	if rec := do(http.MethodPost, "/keyvault/kv1/keys/k1/encrypt?api-version=7.4", `{"value":"plain-text"}`); rec.Code != http.StatusOK {
 		t.Fatalf("encrypt raw %d %s", rec.Code, rec.Body.String())
 	}
 
@@ -103,10 +103,10 @@ func TestKeyVaultMissingResourcesDecryptErrorsAndExportablePEM(t *testing.T) {
 	pkcs1 := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)})
 	pemJSON, _ := json.Marshal(string(pkcs1))
 	body := `{"value":` + string(pemJSON) + `,"policy":{"exportable":true,"keyProperties":{"exportable":true}}}`
-	if rec := do(http.MethodPut, "/keyvault/kv1/certificates/pem-import", body); rec.Code != http.StatusOK {
+	if rec := do(http.MethodPut, "/keyvault/kv1/certificates/pem-import?api-version=7.4", body); rec.Code != http.StatusOK {
 		t.Fatalf("exportable pem import %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := do(http.MethodGet, "/keyvault/kv1/certificates/pem-import", ""); rec.Code != http.StatusOK {
+	if rec := do(http.MethodGet, "/keyvault/kv1/certificates/pem-import?api-version=7.4", ""); rec.Code != http.StatusOK {
 		t.Fatalf("get imported cert %d", rec.Code)
 	}
 

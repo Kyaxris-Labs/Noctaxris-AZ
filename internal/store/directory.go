@@ -90,6 +90,33 @@ const (
 	SeededLabUserPassword  = "LabUser!Pass1"
 )
 
+// Neutral display names for the seeded directory fixtures. The well-known
+// object ids and login UPNs stay stable for existing clients.
+const (
+	SeededAdminGroupDisplayName      = "Identity Administrators"
+	SeededOperationsGroupDisplayName = "Operations"
+	SeededPortalAppDisplayName       = "Directory Portal"
+	SeededAdminDisplayName           = "Alex Morgan"
+	SeededUserDisplayName            = "Jordan Lee"
+)
+
+// DirectoryPasswordCredential is password credential metadata (never the secret).
+type DirectoryPasswordCredential struct {
+	ID         string
+	ResourceID string
+	Display    string
+	Hint       string
+	CreatedAt  string
+}
+
+// DirectoryKeyCredential is key credential metadata (never the private key/PEM).
+type DirectoryKeyCredential struct {
+	ID         string
+	ResourceID string
+	Usage      string
+	KeyType    string
+}
+
 // SeedDirectory writes a small lab graph if users are empty.
 // NOCTAXRIS_AZ_DISABLE_DEFAULT_USERS skips the fixed lab-admin@lab.local and
 // lab-user@lab.local accounts (and their admin memberships) while still seeding
@@ -122,15 +149,16 @@ func (s *Store) SeedDirectory(tenantID string) error {
 		userHash := HashUserPassword(SeededLabUserPassword)
 		if _, err := s.db.Exec(`INSERT INTO entra_users (id, tenant_id, user_principal_name, display_name, mail, department, job_title, password_hash, created_at)
 VALUES (?,?,?,?,?,?,?,?,?), (?,?,?,?,?,?,?,?,?)`,
-			adminID, tenantID, "lab-admin@lab.local", "Lab Admin", "lab-admin@lab.local", "IT", "Administrator", adminHash, now,
-			userID, tenantID, "lab-user@lab.local", "Lab User", "lab-user@lab.local", "Engineering", "Engineer", userHash, now); err != nil {
+			adminID, tenantID, "lab-admin@lab.local", SeededAdminDisplayName, "lab-admin@lab.local", "IT", "Administrator", adminHash, now,
+			userID, tenantID, "lab-user@lab.local", SeededUserDisplayName, "lab-user@lab.local", "Engineering", "Engineer", userHash, now); err != nil {
 			return err
 		}
 	}
+	adminGroupMail := "identity-admins@" + config.OrganizationDomain()
 	if _, err := s.db.Exec(`INSERT OR IGNORE INTO entra_groups (id, tenant_id, display_name, mail, security_enabled, membership_rule, membership_rule_processing_state, created_at)
 VALUES (?,?,?,?,1,'','',?), (?,?,?,?,1,'','On',?)`,
-		groupID, tenantID, "Lab Admins", "lab-admins@lab.local", now,
-		nestedID, tenantID, "Nested Lab", "", now); err != nil {
+		groupID, tenantID, SeededAdminGroupDisplayName, adminGroupMail, now,
+		nestedID, tenantID, SeededOperationsGroupDisplayName, "", now); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(`INSERT OR IGNORE INTO entra_group_members (group_id, member_id, member_type) VALUES (?,?,?)`,
@@ -144,11 +172,11 @@ VALUES (?,?,?,?,1,'','',?), (?,?,?,?,1,'','On',?)`,
 		}
 	}
 	if _, err := s.db.Exec(`INSERT OR IGNORE INTO entra_apps (tenant_id, app_id, display_name, created_at, object_id) VALUES (?,?,?,?,?)`,
-		tenantID, appID, "Lab App", now, appObj); err != nil {
+		tenantID, appID, SeededPortalAppDisplayName, now, appObj); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(`INSERT OR IGNORE INTO entra_service_principals (id, tenant_id, app_id, display_name, created_at) VALUES (?,?,?,?,?)`,
-		spID, tenantID, appID, "Lab App", now); err != nil {
+		spID, tenantID, appID, SeededPortalAppDisplayName, now); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(`INSERT OR IGNORE INTO entra_directory_roles (id, tenant_id, display_name, template_id, created_at)
@@ -517,6 +545,108 @@ func (s *Store) ListOwners(resourceID string) ([]string, error) {
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+// ListOwnedObjects returns resource ids owned by ownerID (case-insensitive).
+func (s *Store) ListOwnedObjects(ownerID string) ([]string, error) {
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerID == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT resource_id FROM entra_owners WHERE lower(owner_id) = lower(?) ORDER BY rowid`, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// LookupPrincipalKind resolves a directory principal id to User, Group, or
+// ServicePrincipal when it is present in the store. Unknown ids return found=false.
+func (s *Store) LookupPrincipalKind(id string) (kind string, found bool, err error) {
+	id = strings.TrimSpace(id)
+	if id == "" || s == nil || s.db == nil {
+		return "", false, nil
+	}
+	var n int
+	rowExists := func(q string, args ...any) (bool, error) {
+		err := s.db.QueryRow(q, args...).Scan(&n)
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if ok, err := rowExists(`SELECT 1 FROM entra_users WHERE id = ? OR lower(user_principal_name) = lower(?) LIMIT 1`, id, id); err != nil {
+		return "", false, err
+	} else if ok {
+		return "User", true, nil
+	}
+	if ok, err := rowExists(`SELECT 1 FROM entra_groups WHERE id = ? LIMIT 1`, id); err != nil {
+		return "", false, err
+	} else if ok {
+		return "Group", true, nil
+	}
+	for _, q := range []string{
+		`SELECT 1 FROM entra_service_principals WHERE id = ? OR lower(app_id) = lower(?) LIMIT 1`,
+		`SELECT 1 FROM entra_apps WHERE lower(app_id) = lower(?) OR lower(object_id) = lower(?) LIMIT 1`,
+		`SELECT 1 FROM managed_identities WHERE principal_id = ? OR lower(client_id) = lower(?) LIMIT 1`,
+		`SELECT 1 FROM system_assigned_identities WHERE principal_id = ? OR lower(client_id) = lower(?) LIMIT 1`,
+	} {
+		if ok, err := rowExists(q, id, id); err != nil {
+			return "", false, err
+		} else if ok {
+			return "ServicePrincipal", true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// ListPasswordCredentials returns password credential metadata for a resource,
+// excluding secret hashes.
+func (s *Store) ListPasswordCredentials(resourceID string) ([]DirectoryPasswordCredential, error) {
+	rows, err := s.db.Query(`SELECT id, resource_id, display_name, hint, created_at FROM entra_passwords WHERE resource_id = ? ORDER BY rowid`, resourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DirectoryPasswordCredential
+	for rows.Next() {
+		var c DirectoryPasswordCredential
+		if err := rows.Scan(&c.ID, &c.ResourceID, &c.Display, &c.Hint, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ListKeyCredentials returns key credential metadata for a resource, excluding PEM material.
+func (s *Store) ListKeyCredentials(resourceID string) ([]DirectoryKeyCredential, error) {
+	rows, err := s.db.Query(`SELECT id, resource_id, usage, key_type FROM entra_key_credentials WHERE resource_id = ? ORDER BY rowid`, resourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DirectoryKeyCredential
+	for rows.Next() {
+		var c DirectoryKeyCredential
+		if err := rows.Scan(&c.ID, &c.ResourceID, &c.Usage, &c.KeyType); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) AddOwner(resourceID, ownerID, ownerType string) error {

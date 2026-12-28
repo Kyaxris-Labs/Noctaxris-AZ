@@ -52,12 +52,25 @@ func TestAllowedMetadataHostsAndBareLoopback(t *testing.T) {
 	if err := httpegress.Allowed("http://metadata.google.internal/"); err == nil {
 		t.Fatal("google metadata host must deny")
 	}
+	// When an allowlist is configured, an unrelated loopback URL is not
+	// implicitly allowed.
+	if err := httpegress.Allowed("http://127.0.0.1:8080/hook"); err == nil {
+		t.Fatal("loopback URL must match configured allowlist")
+	}
 
 	t.Setenv(httpegress.EnvHTTPAllowlist, "http://127.0.0.1/")
 	if err := httpegress.Allowed("http://127.0.0.1/"); err == nil {
 		t.Fatal("bare loopback without port must deny")
 	}
+	t.Setenv(httpegress.EnvHTTPAllowlist, "http://127.0.0.1:8080/hook")
+	if err := httpegress.Allowed("http://127.0.0.1:8080/hook"); err != nil {
+		t.Fatalf("exact allowlisted loopback: %v", err)
+	}
+	if err := httpegress.Allowed("http://127.0.0.1:4599/other"); err == nil {
+		t.Fatal("non-allowlisted loopback port must deny")
+	}
 
+	t.Setenv(httpegress.EnvHTTPAllowlist, "")
 	if err := httpegress.Allowed("http://127.0.0.1:8080/hook"); err != nil {
 		t.Fatal(err)
 	}
