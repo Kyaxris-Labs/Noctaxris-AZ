@@ -2,16 +2,9 @@
 
 ## Unreleased
 
-- Identity: RS256/PS256 client assertion verification (MSAL.NET certificate `Connect-AzAccount` compatibility), rejecting `alg=none` and non-allowlisted algorithms.
-- RBAC: `roleDefinitions` list/get at resource group and resource scopes, roleName/type filters, and ARM authorization path canonicalization for real Azure CLI/Az PowerShell name resolution.
-- Key Vault: data-plane API version compatibility includes `2026-04-01` (and `2016-10-01`) with consistent version checks across secrets, keys, and certificates.
-- Cosmos DB: ARM database account GET/list metadata includes `backupPolicy`, locations, failover policies, and account feature fields required by Az.CosmosDB `Get-AzCosmosDBAccount`.
-- ACR: V1 tag/manifest metadata shapes for Azure CLI (`tag`/`manifest` wrappers, architecture/os/mediaType/configMediaType), admin `listCredentials`, and `grant_type=password` OAuth token support for `--username/--password` flows.
-- Table Storage: standard OData Table REST routes and JSON responses for Azure CLI and Python `azure-data-tables` table/entity operations with Shared Key/SAS, preserving legacy lab JSON routes.
-
 ## 1.8.0
 
-Minor after 1.7.0: standard Azure protocol compatibility for Azure CLI, PowerShell, Registry V2/OCI tooling and official Python SDKs; real AMQP 1.0 Service Bus and Event Hubs support with AMQPS; hardened token, federation, and directory defaults; Event Grid, Key Vault, ACR and ARM management parity.
+Minor after 1.7.0: standard Azure protocol compatibility for Azure CLI, PowerShell, Registry V2/OCI tooling and official Python SDKs; real AMQP 1.0 Service Bus and Event Hubs support with AMQPS; hardened token, federation, and directory defaults; Event Grid, Key Vault, ACR and ARM management parity. Docker Hub: `kyaxris/noctaxris-az` (`1.8.0`, `1.8`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
 
 - Storage: standard Blob/Queue/Table Shared Key canonicalization and verification, standard service and account SAS validation with scope/expiry/protocol checks, Azure XML/error/header responses, range reads, real blob content lengths, standard queue XML routes, and Azure CLI/Python SDK compatibility.
 - Cosmos DB: standard master-key HMAC authentication and `type=aad` SDK support, SDK initialization/database/container/document/query routes, partition-key handling, ARM SQL database/container metadata routes, and Azure CLI/SDK compatibility.
@@ -22,6 +15,12 @@ Minor after 1.7.0: standard Azure protocol compatibility for Azure CLI, PowerShe
 - Key Vault: standard secret get/list/versions/set/delete/recover/backup/restore APIs, stable metadata, paging, host-root and path-style routes, API-version validation, and Azure CLI/Python SDK compatibility.
 - Identity and security: optional `NOCTAXRIS_AZ_DISABLE_DEFAULT_USERS` to omit seeded default directory users, `NOCTAXRIS_AZ_LAB_OIDC_ISSUER` to pin the lab OIDC issuer identity, client-bound refresh tokens, exact federated-credential issuer matching, directory-role/owner gating for Graph application and service-principal reads, supported-audience validation, Basic client authentication, and on-behalf-of app-token rejection.
 - ARM and tooling: modern `/metadata/endpoints` fields, Azure CLI instance-discovery compatibility, `/directoryObjects/getByIds`, provider and resource inventory routes, wildcard/subscription resource paths, role-definition resolution in assignment responses, and PowerShell Az.Accounts/Az.Resources compatibility.
+- Identity: RS256/PS256 client assertion verification (MSAL.NET certificate `Connect-AzAccount` compatibility), rejecting `alg=none` and non-allowlisted algorithms.
+- RBAC: `roleDefinitions` list/get at resource group and resource scopes, roleName/type filters, and ARM authorization path canonicalization for real Azure CLI/Az PowerShell name resolution.
+- Key Vault: data-plane API version compatibility includes `2026-04-01` (and `2016-10-01`) with consistent version checks across secrets, keys, and certificates.
+- Cosmos DB: ARM database account GET/list metadata includes `backupPolicy`, locations, failover policies, and account feature fields required by Az.CosmosDB `Get-AzCosmosDBAccount`.
+- ACR: V1 tag/manifest metadata shapes for Azure CLI (`tag`/`manifest` wrappers, architecture/os/mediaType/configMediaType), admin `listCredentials`, and `grant_type=password` OAuth token support for `--username/--password` flows.
+- Table Storage: standard OData Table REST routes and JSON responses for Azure CLI and Python `azure-data-tables` table/entity operations with Shared Key/SAS, preserving legacy lab JSON routes.
 
 ## 1.7.0
 
